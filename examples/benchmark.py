@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
+import platform
 import sys
 import timeit
+from importlib.metadata import PackageNotFoundError, version
 
 ITERATIONS = 10_000
-REPEAT = 3
+REPEAT = 5
 
 
 def bench(label: str, stmt: str, setup: str, number: int = ITERATIONS) -> float:
@@ -238,12 +241,7 @@ def print_comparison(
 
 def numpy_benchmarks() -> None:
     """Run numpy array quantity benchmarks."""
-    try:
-        import importlib.util
-
-        if importlib.util.find_spec("numpy") is None:
-            raise ImportError
-    except ImportError:
+    if importlib.util.find_spec("numpy") is None:
         print("\nNumPy not installed, skipping array benchmarks")
         return
 
@@ -255,7 +253,7 @@ def numpy_benchmarks() -> None:
         "from pintrs import UnitRegistry; "
         "from pintrs.numpy_support import ArrayQuantity; "
         "ureg = UnitRegistry(); "
-        "arr = np.random.rand(1000); "
+        "arr = np.arange(1000, dtype=np.float64) / 1000; "
         "q = ArrayQuantity(arr, 'meter', ureg)"
     )
 
@@ -272,12 +270,10 @@ def numpy_benchmarks() -> None:
 
 def numpy_pint_comparison() -> None:
     """Compare numpy array performance between pintrs and pint."""
-    try:
-        import importlib.util
-
-        if importlib.util.find_spec("numpy") is None or importlib.util.find_spec("pint") is None:
-            raise ImportError
-    except ImportError:
+    if (
+        importlib.util.find_spec("numpy") is None
+        or importlib.util.find_spec("pint") is None
+    ):
         return
 
     print("\nNumPy array comparison (1000 elements, pintrs vs pint)")
@@ -287,7 +283,7 @@ def numpy_pint_comparison() -> None:
         "import numpy as np; "
         "from pintrs import UnitRegistry; "
         "ureg = UnitRegistry(); "
-        "arr = np.random.rand(1000); "
+        "arr = np.arange(1000, dtype=np.float64) / 1000; "
         "q = ureg.Quantity(arr, 'meter')"
     )
 
@@ -295,11 +291,17 @@ def numpy_pint_comparison() -> None:
         "import numpy as np; "
         "from pint import UnitRegistry; "
         "ureg = UnitRegistry(); "
-        "arr = np.random.rand(1000); "
+        "arr = np.arange(1000, dtype=np.float64) / 1000; "
         "q = ureg.Quantity(arr, 'meter')"
     )
 
-    numpy_setup = "import numpy as np; arr = np.random.rand(1000)"
+    numpy_setup = "import numpy as np; arr = np.arange(1000, dtype=np.float64) / 1000"
+
+    nonlinear_setup = (
+        "; temperature = ureg.Quantity(arr, 'degC'); level = ureg.Quantity(arr, 'dBm')"
+    )
+    pintrs_setup += nonlinear_setup
+    pint_setup += nonlinear_setup
 
     ops = [
         ("Create", "ureg.Quantity(arr, 'meter')"),
@@ -307,9 +309,14 @@ def numpy_pint_comparison() -> None:
         ("Add arrays", "q + q"),
         ("Multiply scalar", "q * 2.0"),
         ("Sum", "q.sum()"),
+        ("Convert (degC -> K)", "temperature.to('kelvin')"),
+        ("Convert (dBm -> W)", "level.to('watt')"),
     ]
 
-    print(f"  {'Operation':<30s} {'pintrs':>10s} {'pint':>10s} {'numpy':>10s} {'speedup':>8s}")
+    print(
+        f"  {'Operation':<30s} {'pintrs':>10s} {'pint':>10s} "
+        f"{'numpy':>10s} {'speedup':>8s}"
+    )
     print("  " + "-" * 68)
 
     numpy_stmts = {
@@ -318,35 +325,55 @@ def numpy_pint_comparison() -> None:
         "Add arrays": "arr + arr",
         "Multiply scalar": "arr * 2.0",
         "Sum": "arr.sum()",
+        "Convert (degC -> K)": "arr + 273.15",
+        "Convert (dBm -> W)": "0.001 * 10 ** (arr / 10)",
     }
 
     for label, stmt in ops:
-        t_pintrs = min(timeit.repeat(stmt, setup=pintrs_setup, number=ITERATIONS, repeat=REPEAT))
+        t_pintrs = min(
+            timeit.repeat(stmt, setup=pintrs_setup, number=ITERATIONS, repeat=REPEAT)
+        )
         t_pintrs_us = t_pintrs / ITERATIONS * 1e6
-        t_pint = min(timeit.repeat(stmt, setup=pint_setup, number=ITERATIONS, repeat=REPEAT))
+        t_pint = min(
+            timeit.repeat(stmt, setup=pint_setup, number=ITERATIONS, repeat=REPEAT)
+        )
         t_pint_us = t_pint / ITERATIONS * 1e6
         t_numpy = min(
-            timeit.repeat(numpy_stmts[label], setup=numpy_setup, number=ITERATIONS, repeat=REPEAT)
+            timeit.repeat(
+                numpy_stmts[label], setup=numpy_setup, number=ITERATIONS, repeat=REPEAT
+            )
         )
         t_numpy_us = t_numpy / ITERATIONS * 1e6
         speedup = t_pint_us / t_pintrs_us
         print(
-            f"  {label:<30s} {t_pintrs_us:8.1f}us {t_pint_us:8.1f}us "
-            f"{t_numpy_us:8.1f}us {speedup:6.1f}x"
+            f"  {label:<30s} {t_pintrs_us:8.2f}us {t_pint_us:8.2f}us "
+            f"{t_numpy_us:8.2f}us {speedup:6.1f}x"
         )
+
+
+def package_version(package: str) -> str:
+    """Return a package's installed version or its absence."""
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return "not installed"
 
 
 def main() -> None:
     """Run all benchmarks."""
     print(f"Python {sys.version}")
-    print(f"Iterations: {ITERATIONS}, Repeats: {REPEAT}\n")
+    print(f"Platform: {platform.system()} {platform.machine()}")
+    for package in ("pintrs", "pint", "numpy"):
+        print(f"{package}: {package_version(package)}")
+    print(f"Iterations: {ITERATIONS}, Repeats: {REPEAT} (best time reported)")
+    print("Registry construction and array setup are excluded from timings.\n")
 
     pintrs_results = run_pintrs_benchmarks()
 
     has_pint = False
     pint_results: dict[str, float] = {}
     try:
-        import pint  # noqa: F401
+        importlib.import_module("pint")
 
         has_pint = True
     except ImportError:

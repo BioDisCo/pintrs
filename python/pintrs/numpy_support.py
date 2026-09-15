@@ -136,6 +136,26 @@ if has_numpy:
             mag = np.asarray(mag, dtype=float)
         return mag * factor
 
+    def _convert_real_magnitude(
+        mag: NDArray[Any], src: str, dst: str, registry: _UnitRegistry
+    ) -> NDArray[Any]:
+        """Resolve a conversion once, retaining scalar context fallback."""
+        try:
+            converted: NDArray[Any] = registry._convert_array(
+                np.asarray(mag, dtype=float), src, dst
+            )
+            return converted
+        except DimensionalityError:
+            if not mag.size:
+                raise
+            # User contexts can bridge dimensions through scalar Quantity.to().
+            return np.array(
+                [
+                    registry.Quantity(float(x), src).to(dst).magnitude
+                    for x in mag.ravel()
+                ]
+            ).reshape(mag.shape)
+
     def _bare_src(
         operand_unit: str | None, ref_unit: str | None, registry: Any
     ) -> str | None:
@@ -182,12 +202,7 @@ if has_numpy:
                 # 32 degF -> 0 degC, not 17.78), matching pint for the array
                 # combination/selection handlers (concatenate, stack, where, ...).
                 arr = np.asarray(mag, dtype=float)
-                out = np.array(
-                    [
-                        registry.Quantity(float(x), operand_unit).to(dst).magnitude
-                        for x in arr.ravel()
-                    ]
-                ).reshape(arr.shape)
+                out = _convert_real_magnitude(arr, operand_unit, dst, registry)
                 return out if arr.ndim else out.item()
             return _convert_mag(mag, operand_unit, dst, registry)
         if ref_unit is None or registry is None:
@@ -358,12 +373,7 @@ if has_numpy:
                 mag = np.asarray(self._magnitude)
                 if np.iscomplexobj(mag):
                     return self._convert_complex(mag, src, target)
-                return np.array(
-                    [
-                        reg.Quantity(float(x), src).to(target).magnitude
-                        for x in mag.ravel()
-                    ]
-                ).reshape(mag.shape)
+                return _convert_real_magnitude(mag, src, target, reg)
             return self._magnitude * reg._get_conversion_factor(src, target)
 
         def _convert_complex(

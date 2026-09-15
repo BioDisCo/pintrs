@@ -29,29 +29,36 @@ speed = (distance / time).to("m/s")
 
 ## How much faster?
 
-Here's what you get for that one-line change. Measured with Python 3.12; run `python examples/benchmark.py` to reproduce.
+Measured on 2026-09-15 on an Intel Core i5-12600K (Linux x86_64), with Python 3.13.5,
+pintrs 0.4.6 built in release mode, pint 0.26.1, and NumPy 2.4.3.
+Results are the best of five runs of 10,000 operations with warm unit caches;
+registry construction and array setup are excluded. Timings vary by machine
+and dependency versions. Run `python examples/benchmark.py` to reproduce.
 
 **Scalar operations:**
 
 | Operation | pintrs | pint | Speedup |
 |---|--:|--:|--:|
-| Parse expression | 0.6 us | 140 us | **219x** |
-| Conversion (`q.to("km")`) | 1.0 us | 46 us | **46x** |
-| Multiply by scalar | 0.3 us | 7.0 us | **25x** |
-| Quantity creation | 0.5 us | 7.7 us | **16x** |
-| To base units | 0.4 us | 3.4 us | **8x** |
-| Addition (same units) | 0.5 us | 4.5 us | **8x** |
-| Multiply quantities | 0.8 us | 5.5 us | **7x** |
+| Quantity from string (`"9.81 m/s**2"`) | 0.46 us | 66.86 us | **146.3x** |
+| Conversion (km → m) | 0.28 us | 8.76 us | **31.0x** |
+| Multiply by scalar | 0.27 us | 6.27 us | **23.2x** |
+| Quantity creation | 0.34 us | 4.35 us | **12.7x** |
+| To base units | 0.25 us | 7.26 us | **28.9x** |
+| Addition (same units) | 0.66 us | 5.64 us | **8.5x** |
+| Multiply quantities | 0.72 us | 6.02 us | **8.4x** |
+| Parse units (`"kg * m / s ** 2"`) | 0.36 us | 2.14 us | **6.0x** |
 
-**NumPy arrays (1000 elements):**
+**NumPy arrays (1000 float64 elements, created with `ureg.Quantity`):**
 
 | Operation | pintrs | pint | Speedup |
 |---|--:|--:|--:|
-| Conversion (`arr.to("km")`) | 1.7 us | 48 us | **28x** |
-| Sum | 1.2 us | 23 us | **19x** |
-| Create | 1.2 us | 8.2 us | **7x** |
-| Multiply by scalar | 1.0 us | 6.9 us | **7x** |
-| Addition | 0.8 us | 5.4 us | **7x** |
+| Conversion (m → km) | 1.11 us | 9.40 us | **8.5x** |
+| Sum | 1.10 us | 20.82 us | **19.0x** |
+| Create | 1.07 us | 4.34 us | **4.0x** |
+| Multiply by scalar | 1.25 us | 7.32 us | **5.8x** |
+| Addition | 1.76 us | 6.26 us | **3.6x** |
+| Temperature conversion (°C → K) | 1.77 us | 16.00 us | **9.0x** |
+| Logarithmic conversion (dBm → W) | 10.21 us | 23.12 us | **2.3x** |
 
 ## Something not working?
 

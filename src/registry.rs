@@ -7,6 +7,54 @@ use crate::units_container::UnitsContainer;
 
 const UNIT_CACHE_MAX: usize = 512;
 
+/// A validated conversion with all unit lookups performed. Keep the arithmetic
+/// order identical for scalar and array values, including offsets and logs.
+pub(crate) enum Conversion {
+    Multiplicative(f64),
+    Offset {
+        src_factor: f64,
+        src_offset: f64,
+        dst_factor: f64,
+        dst_offset: f64,
+    },
+    Logarithmic {
+        src_factor: f64,
+        dst_factor: f64,
+        src_log: Option<(f64, f64)>,
+        dst_log: Option<(f64, f64)>,
+    },
+}
+
+impl Conversion {
+    #[inline]
+    pub(crate) fn apply(&self, value: f64) -> f64 {
+        match *self {
+            Self::Multiplicative(factor) => value * factor,
+            Self::Offset {
+                src_factor,
+                src_offset,
+                dst_factor,
+                dst_offset,
+            } => (value * src_factor + src_offset - dst_offset) / dst_factor,
+            Self::Logarithmic {
+                src_factor,
+                dst_factor,
+                src_log,
+                dst_log,
+            } => {
+                let lin = match src_log {
+                    Some((lb, lf)) => src_factor * lb.powf(value / lf),
+                    None => value * src_factor,
+                };
+                match dst_log {
+                    Some((lb, lf)) => lf * (lin / dst_factor).ln() / lb.ln(),
+                    None => lin / dst_factor,
+                }
+            }
+        }
+    }
+}
+
 /// Internal representation of a unit in the registry.
 #[derive(Debug, Clone)]
 pub struct UnitEntry {
@@ -708,6 +756,23 @@ impl UnitRegistry {
         src: &UnitsContainer,
         dst: &UnitsContainer,
     ) -> PintResult<f64> {
+        // Most conversions are between single units (km -> m, hour -> second).
+        // Compare their cached dimensions directly, without allocating temporary
+        // containers or raising factors to the first power.
+        if src.len() == 1 && dst.len() == 1 {
+            let (src_name, &src_exp) = src.iter().next().unwrap();
+            let (dst_name, &dst_exp) = dst.iter().next().unwrap();
+            if src_exp == 1.0 && dst_exp == 1.0 {
+                self.ensure_unit_info_cached(src_name)?;
+                self.ensure_unit_info_cached(dst_name)?;
+                let src_info = &self.unit_info_cache[src_name];
+                let dst_info = &self.unit_info_cache[dst_name];
+                if src_info.2 == dst_info.2 {
+                    return Ok(src_info.0 / dst_info.0);
+                }
+            }
+        }
+
         // Check dimensionality compatibility
         let src_dim = self.get_dimensionality(src)?;
         let dst_dim = self.get_dimensionality(dst)?;
@@ -952,7 +1017,7 @@ impl UnitRegistry {
     ) -> PintResult<f64> {
         // Logarithmic units (dB, Np, ...) convert via their log/exp transform.
         if self.has_log_units(src) || self.has_log_units(dst) {
-            return self.convert_with_log(value, src, dst);
+            return Ok(self.prepare_log_conversion(src, dst)?.apply(value));
         }
 
         // Handle offset units
@@ -960,22 +1025,39 @@ impl UnitRegistry {
         let dst_has_offset = self.has_offset_units(dst);
 
         if src_has_offset || dst_has_offset {
-            return self.convert_with_offset(value, src, dst);
+            return Ok(self.prepare_offset_conversion(src, dst)?.apply(value));
         }
 
         let factor = self.get_conversion_factor(src, dst)?;
         Ok(value * factor)
     }
 
+    /// Resolve units once for a batch of magnitudes. No plan is cached across
+    /// calls, so runtime definition changes are visible on the next conversion.
+    pub(crate) fn prepare_conversion(
+        &mut self,
+        src: &UnitsContainer,
+        dst: &UnitsContainer,
+    ) -> PintResult<Conversion> {
+        if self.has_log_units(src) || self.has_log_units(dst) {
+            self.prepare_log_conversion(src, dst)
+        } else if self.has_offset_units(src) || self.has_offset_units(dst) {
+            self.prepare_offset_conversion(src, dst)
+        } else {
+            Ok(Conversion::Multiplicative(
+                self.get_conversion_factor(src, dst)?,
+            ))
+        }
+    }
+
     /// Convert involving logarithmic units, e.g. `dB <-> dimensionless`,
     /// `dBm <-> watt`. A log unit maps to/from its linear reference value via
     /// `x_lin = scale * logbase^(x_log / logfactor)` (and the inverse).
-    fn convert_with_log(
+    fn prepare_log_conversion(
         &mut self,
-        value: f64,
         src: &UnitsContainer,
         dst: &UnitsContainer,
-    ) -> PintResult<f64> {
+    ) -> PintResult<Conversion> {
         let src_dim = self.get_dimensionality(src)?;
         let dst_dim = self.get_dimensionality(dst)?;
         if src_dim != dst_dim {
@@ -990,16 +1072,12 @@ impl UnitRegistry {
         let dst_log = self.single_log_params(dst);
         let (src_factor, _) = self.get_root_units(src)?;
         let (dst_factor, _) = self.get_root_units(dst)?;
-        // Linear value in the shared reference (root) units.
-        let lin = match src_log {
-            Some((lb, lf)) => src_factor * lb.powf(value / lf),
-            None => value * src_factor,
-        };
-        let result = match dst_log {
-            Some((lb, lf)) => lf * (lin / dst_factor).ln() / lb.ln(),
-            None => lin / dst_factor,
-        };
-        Ok(result)
+        Ok(Conversion::Logarithmic {
+            src_factor,
+            dst_factor,
+            src_log,
+            dst_log,
+        })
     }
 
     #[inline]
@@ -1012,16 +1090,11 @@ impl UnitRegistry {
         false
     }
 
-    fn convert_with_offset(
+    fn prepare_offset_conversion(
         &mut self,
-        value: f64,
         src: &UnitsContainer,
         dst: &UnitsContainer,
-    ) -> PintResult<f64> {
-        // For single offset units like degC -> degF:
-        // 1. Convert to base (kelvin): val_k = (value + src_offset) * src_factor
-        // 2. Convert from base to dst: result = val_k / dst_factor - dst_offset
-
+    ) -> PintResult<Conversion> {
         let src_dim = self.get_dimensionality(src)?;
         let dst_dim = self.get_dimensionality(dst)?;
         if src_dim != dst_dim {
@@ -1047,17 +1120,18 @@ impl UnitRegistry {
                 let src_offset = self.get_unit_offset(src_name);
                 let dst_offset = self.get_unit_offset(dst_name);
 
-                // to_reference: value * scale + offset -> base unit (kelvin)
-                let base_value = value * src_factor + src_offset;
-                // from_reference: (base - offset) / scale -> target unit
-                let result = (base_value - dst_offset) / dst_factor;
-                return Ok(result);
+                return Ok(Conversion::Offset {
+                    src_factor,
+                    src_offset,
+                    dst_factor,
+                    dst_offset,
+                });
             }
         }
 
         // Fallback: multiplicative only
         let factor = self.get_conversion_factor(src, dst)?;
-        Ok(value * factor)
+        Ok(Conversion::Multiplicative(factor))
     }
 
     /// Check if a unit name is known to the registry
@@ -1074,12 +1148,18 @@ impl UnitRegistry {
 
     /// Define a new unit at runtime (e.g. from ureg.define())
     pub fn define_unit(&mut self, def: &UnitDef) -> PintResult<()> {
-        self.try_add_unit(def)
+        self.try_add_unit(def)?;
+        self.unit_info_cache.clear();
+        self.unit_expr_cache.clear();
+        Ok(())
     }
 
     /// Define a new prefix at runtime
     pub fn define_prefix(&mut self, p: &PrefixDef) {
         self.add_prefix(p);
+        self.rebuild_sorted_prefixes();
+        self.unit_info_cache.clear();
+        self.unit_expr_cache.clear();
     }
 
     /// Get all unit canonical names that match a given dimensionality
@@ -1113,15 +1193,14 @@ impl UnitRegistry {
             }
         }
         // Try prefix stripping
-        if let Some((_, base_canonical)) = self.try_strip_prefix(name) {
-            let prefix_len = name.len() - base_canonical.len();
-            if prefix_len > 0 && prefix_len < name.len() {
-                let prefix_str = &name[..prefix_len];
-                // Find the canonical prefix name
-                if let Some(prefix_canonical) = self.prefix_map.get(prefix_str) {
-                    return vec![(prefix_canonical.clone(), base_canonical, "".to_string())];
+        for (prefix, _) in &self.sorted_prefixes {
+            if let Some(remainder) = name.strip_prefix(prefix.as_str()) {
+                if let Some(canonical) = self.name_map.get(remainder) {
+                    if self.units.contains_key(canonical) {
+                        let prefix_name = self.prefix_map.get(prefix).unwrap_or(prefix);
+                        return vec![(prefix_name.clone(), canonical.clone(), "".to_string())];
+                    }
                 }
-                return vec![(prefix_str.to_string(), base_canonical, "".to_string())];
             }
         }
         vec![]

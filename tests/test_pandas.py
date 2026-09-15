@@ -7,7 +7,7 @@ import pytest
 pd = pytest.importorskip("pandas")
 np = pytest.importorskip("numpy")
 
-from pintrs import UnitRegistry
+from pintrs import DimensionalityError, UnitRegistry
 from pintrs.pandas_support import PintArray, PintDtype
 
 
@@ -62,6 +62,58 @@ class TestPintArray:
         arr = PintArray([1.0, 2.0, 3.0], dtype=dtype)
         arr[1] = 5.0
         assert arr[1].magnitude == 5.0
+
+    @pytest.mark.parametrize(
+        ("target", "source", "magnitude", "expected"),
+        [("meter", "kilometer", 1.0, 1000.0), ("degC", "degF", 32.0, 0.0)],
+    )
+    def test_setitem_converts_units(
+        self,
+        ureg: UnitRegistry,
+        target: str,
+        source: str,
+        magnitude: float,
+        expected: float,
+    ) -> None:
+        arr = PintArray([0.0], dtype=PintDtype(target, ureg))
+        arr[0] = ureg.Quantity(magnitude, source)
+        assert arr[0].magnitude == pytest.approx(expected)
+
+    def test_setitem_rejects_incompatible_units(self, ureg: UnitRegistry) -> None:
+        arr = PintArray([7.0], dtype=PintDtype("meter", ureg))
+        with pytest.raises(DimensionalityError):
+            arr[0] = ureg.Quantity(1.0, "second")
+        assert arr[0].magnitude == 7.0
+
+    def test_slice_assignment_converts_units(self, ureg: UnitRegistry) -> None:
+        arr = PintArray([0.0, 0.0], dtype=PintDtype("meter", ureg))
+        arr[:] = [ureg.Quantity(1.0, "meter"), ureg.Quantity(1.0, "kilometer")]
+        np.testing.assert_array_equal(np.asarray(arr), [1.0, 1000.0])
+
+    @pytest.mark.parametrize("explicit_dtype", [True, False])
+    def test_from_sequence_converts_units(
+        self, ureg: UnitRegistry, explicit_dtype: bool
+    ) -> None:
+        ureg.define("review_length = 2 * meter")
+        values = [ureg.Quantity(1.0, "review_length"), ureg.Quantity(6.0, "meter")]
+        dtype = PintDtype("meter", ureg) if explicit_dtype else None
+        arr = PintArray._from_sequence(values, dtype=dtype)
+        assert arr.registry is ureg
+        np.testing.assert_allclose(
+            np.asarray(arr), [2.0, 6.0] if explicit_dtype else [1.0, 3.0]
+        )
+
+    def test_from_sequence_rejects_incompatible_units(self, ureg: UnitRegistry) -> None:
+        with pytest.raises(DimensionalityError):
+            PintArray._from_sequence(
+                [ureg.Quantity(1, "meter"), ureg.Quantity(1, "second")]
+            )
+
+    def test_empty_conversion_checks_dimensions(self, ureg: UnitRegistry) -> None:
+        arr = PintArray([], dtype=PintDtype("degC", ureg))
+        with pytest.raises(DimensionalityError):
+            arr.to("meter")
+        assert len(arr.to("kelvin")) == 0
 
     def test_isna(self, ureg: UnitRegistry) -> None:
         dtype = PintDtype("meter", ureg)

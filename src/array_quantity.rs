@@ -6,7 +6,7 @@ use numpy::{PyArray1, PyArrayMethods, PyUntypedArrayMethods};
 use once_cell::sync::OnceCell;
 use pyo3::prelude::*;
 
-use crate::registry::UnitRegistry as RustRegistry;
+use crate::registry::{Conversion, UnitRegistry as RustRegistry};
 use crate::units_container::UnitsContainer;
 use crate::{
     ensure_units_multiplicative, registry_pyobject, PintResultExt, PyQuantity, PyUnit,
@@ -27,24 +27,15 @@ fn np_mul_scalar<'py>(
 /// the offset/log transform element-wise, matching scalar `Quantity.to()`.
 fn convert_array_magnitude<'py>(
     arr: &Bound<'py, PyArray1<f64>>,
-    reg: &mut RustRegistry,
-    src: &UnitsContainer,
-    dst: &UnitsContainer,
+    conversion: &Conversion,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    if reg.has_offset_units(src)
-        || reg.has_log_units(src)
-        || reg.has_offset_units(dst)
-        || reg.has_log_units(dst)
-    {
-        let values = arr.to_vec()?;
-        let mut out = Vec::with_capacity(values.len());
-        for v in values {
-            out.push(reg.convert(v, src, dst).to_py()?);
-        }
-        Ok(PyArray1::from_vec(arr.py(), out))
+    if let Conversion::Multiplicative(factor) = conversion {
+        np_mul_scalar(arr, *factor)
     } else {
-        let factor = reg.get_conversion_factor(src, dst).to_py()?;
-        np_mul_scalar(arr, factor)
+        let readonly = arr.readonly();
+        let values = readonly.as_array();
+        let out = values.iter().map(|&v| conversion.apply(v)).collect();
+        Ok(PyArray1::from_vec(arr.py(), out))
     }
 }
 
@@ -70,11 +61,15 @@ impl PyArrayQuantity {
     /// this one's registry. Centralises the construction boilerplate.
     #[inline]
     fn rebuild(&self, magnitude: Bound<'_, PyArray1<f64>>, units: UnitsContainer) -> Self {
+        let cached_registry_obj = OnceCell::new();
+        if let Some(registry) = self.cached_registry_obj.get() {
+            let _ = cached_registry_obj.set(registry.clone_ref(magnitude.py()));
+        }
         Self {
             magnitude: magnitude.unbind(),
             units,
             registry: Arc::clone(&self.registry),
-            cached_registry_obj: OnceCell::new(),
+            cached_registry_obj,
         }
     }
 
@@ -110,6 +105,9 @@ impl PyArrayQuantity {
     fn add_sub(&self, py: Python<'_>, other: &Bound<'_, PyAny>, op: &str) -> PyResult<PyObject> {
         let a = self.magnitude.bind(py);
         if let Ok(other_aq) = other.extract::<PyRef<'_, Self>>() {
+            if !self.can_add_directly(&other_aq.registry, &other_aq.units) {
+                return Ok(py.NotImplemented());
+            }
             let b = other_aq.magnitude.bind(py);
             let factor = self.conversion_factor_from(&other_aq.units)?;
             let result: Bound<'_, PyArray1<f64>> = if factor == 1.0 {
@@ -121,6 +119,9 @@ impl PyArrayQuantity {
             return self.wrap(py, result, self.units.clone());
         }
         if let Ok(q) = other.extract::<PyQuantity>() {
+            if !self.can_add_directly(&q.registry, &q.units) {
+                return Ok(py.NotImplemented());
+            }
             let factor = self.conversion_factor_from(&q.units)?;
             let result: Bound<'_, PyArray1<f64>> = a
                 .call_method1(op, (q.magnitude * factor,))?
@@ -128,6 +129,15 @@ impl PyArrayQuantity {
             return self.wrap(py, result, self.units.clone());
         }
         Ok(py.NotImplemented())
+    }
+
+    /// Offset/log arithmetic and mixed registries retain the Python dispatch.
+    fn can_add_directly(&self, registry: &SharedRegistry, units: &UnitsContainer) -> bool {
+        if !Arc::ptr_eq(&self.registry, registry) {
+            return false;
+        }
+        let reg = self.registry.lock().unwrap();
+        !reg.is_non_multiplicative(&self.units) && !reg.is_non_multiplicative(units)
     }
 }
 
@@ -246,8 +256,9 @@ impl PyArrayQuantity {
         let dst_str = crate::extract_units_string(units)?;
         let mut reg = self.registry.lock().unwrap();
         let dst = reg.parse_unit_expr(&dst_str).to_py()?;
-        let result = convert_array_magnitude(self.magnitude.bind(py), &mut reg, &self.units, &dst)?;
+        let conversion = reg.prepare_conversion(&self.units, &dst).to_py()?;
         drop(reg);
+        let result = convert_array_magnitude(self.magnitude.bind(py), &conversion)?;
         Ok(self.rebuild(result, dst))
     }
 
@@ -255,17 +266,18 @@ impl PyArrayQuantity {
         let dst_str = crate::extract_units_string(units)?;
         let mut reg = self.registry.lock().unwrap();
         let dst = reg.parse_unit_expr(&dst_str).to_py()?;
-        let result = convert_array_magnitude(self.magnitude.bind(py), &mut reg, &self.units, &dst)?;
+        let conversion = reg.prepare_conversion(&self.units, &dst).to_py()?;
         drop(reg);
+        let result = convert_array_magnitude(self.magnitude.bind(py), &conversion)?;
         Ok(result.unbind())
     }
 
     fn to_base_units(&self, py: Python<'_>) -> PyResult<Self> {
         let mut reg = self.registry.lock().unwrap();
         let (_factor, root_units) = reg.get_root_units(&self.units).to_py()?;
-        let result =
-            convert_array_magnitude(self.magnitude.bind(py), &mut reg, &self.units, &root_units)?;
+        let conversion = reg.prepare_conversion(&self.units, &root_units).to_py()?;
         drop(reg);
+        let result = convert_array_magnitude(self.magnitude.bind(py), &conversion)?;
         Ok(self.rebuild(result, root_units))
     }
 

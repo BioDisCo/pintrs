@@ -246,6 +246,28 @@ impl PyUnitRegistry {
         reg.convert(value, &src_uc, &dst_uc).to_py()
     }
 
+    /// Internal: apply one validated conversion to a real array of any shape.
+    fn _convert_array<'py>(
+        &self,
+        py: Python<'py>,
+        magnitude: numpy::PyReadonlyArrayDyn<'py, f64>,
+        src: &str,
+        dst: &str,
+    ) -> PyResult<Bound<'py, numpy::PyArrayDyn<f64>>> {
+        use numpy::IntoPyArray;
+
+        let conversion = {
+            let mut reg = self.inner.lock().unwrap();
+            let src_units = reg.parse_unit_expr(src).to_py()?;
+            let dst_units = reg.parse_unit_expr(dst).to_py()?;
+            reg.prepare_conversion(&src_units, &dst_units).to_py()?
+        };
+        Ok(magnitude
+            .as_array()
+            .mapv(|value| conversion.apply(value))
+            .into_pyarray(py))
+    }
+
     /// Define a new unit at runtime: ureg.define("smoot = 1.7018 * meter")
     fn define(&self, definition: &str) -> PyResult<()> {
         let defs = crate::parser::parse_definitions(definition);

@@ -34,6 +34,7 @@ except ImportError:
 
 if has_pandas:
     from pintrs._core import UnitRegistry as _UnitRegistry
+    from pintrs.numpy_support import _convert_real_magnitude
 
     class PintDtype(ExtensionDtype):  # type: ignore[misc]
         """A pandas ExtensionDtype for unit-aware data.
@@ -129,18 +130,15 @@ if has_pandas:
             copy: bool = False,
         ) -> PintArray:
             values = []
-            inferred_units: str | None = None
             for s in scalars:
                 if hasattr(s, "magnitude"):
-                    values.append(s.magnitude)
-                    if inferred_units is None and hasattr(s, "units"):
-                        inferred_units = str(s.units)
+                    if dtype is None:
+                        dtype = PintDtype(str(s.units), s._REGISTRY)
+                    values.append(s.to(dtype.units).magnitude)
                 elif s is None or (isinstance(s, float) and np.isnan(s)):
                     values.append(float("nan"))
                 else:
                     values.append(float(s))
-            if dtype is None and inferred_units is not None:
-                dtype = PintDtype(inferred_units)
             return PintArray(np.array(values, dtype=float), dtype=dtype, copy=copy)
 
         @classmethod
@@ -176,7 +174,9 @@ if has_pandas:
 
         def __setitem__(self, key: Any, value: Any) -> None:
             if hasattr(value, "magnitude"):
-                self._data[key] = value.magnitude
+                self._data[key] = value.to(self.units).magnitude
+            elif isinstance(value, (list, tuple)):
+                self._data[key] = self._from_sequence(value, dtype=self._dtype)._data
             elif value is None:
                 self._data[key] = float("nan")
             else:
@@ -258,12 +258,7 @@ if has_pandas:
             if reg._is_non_multiplicative(src) or reg._is_non_multiplicative(units):
                 # Offset/log units need their full transform (degC -> kelvin adds
                 # 273.15; dBW -> watt exponentiates), not a single factor.
-                data = np.array(
-                    [
-                        reg.Quantity(float(v), src).to(units).magnitude
-                        for v in self._data
-                    ]
-                )
+                data = _convert_real_magnitude(self._data, src, units, reg)
             else:
                 data = self._data * reg._get_conversion_factor(src, units)
             return PintArray(data, dtype=PintDtype(units, reg))

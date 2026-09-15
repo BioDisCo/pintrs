@@ -164,19 +164,14 @@ def _make_array_quantity(
     units: str,
     registry: Any = None,
 ) -> Any:
-    """Create an ArrayQuantity, using Rust for real f64 1D arrays.
-
-    Complex arrays are kept on the pure-Python backend, which preserves the
-    imaginary part (the Rust array stores f64 only).
-    """
+    """Use Rust for 1D float64 arrays, preserving all other dtypes in Python."""
     if _RustArrayQuantity is not None:
         try:
             import numpy as np  # noqa: PLC0415
 
-            if not np.iscomplexobj(np.asarray(magnitude)):
-                arr = np.asarray(magnitude, dtype=np.float64)
-                if arr.ndim == 1:
-                    return _RustArrayQuantity(arr, units, registry)
+            arr = np.asarray(magnitude)
+            if arr.ndim == 1 and arr.dtype == np.float64:
+                return _RustArrayQuantity(arr, units, registry)
         except (TypeError, ValueError):
             pass
     return _PyArrayQuantity(magnitude, units, registry)
@@ -940,9 +935,7 @@ if _RustArrayQuantity is not None:
         return _binop
 
     for _raq_method in (
-        "__add__",
         "__radd__",
-        "__sub__",
         "__rsub__",
         "__mod__",
         "__rmod__",
@@ -962,6 +955,27 @@ if _RustArrayQuantity is not None:
         "__ge__",
     ):
         setattr(_RustArrayQuantity, _raq_method, _make_raq_binop(_raq_method))
+
+    def _make_raq_additive(orig: Any, method_name: str) -> Any:
+        def _binop(self: Any, other: Any) -> Any:
+            result = orig(self, other)
+            if result is NotImplemented:
+                return getattr(_raq_to_py(self), method_name)(_raq_to_py(other))
+            # Preserve the Python ArrayQuantity result and its full array API.
+            # Only the input wrappers are eliminated on the native path.
+            return _PyArrayQuantity(result.m, self._units_str, self._REGISTRY)
+
+        _binop.__name__ = method_name
+        return _binop
+
+    for _raq_additive in ("__add__", "__sub__"):
+        setattr(
+            _RustArrayQuantity,
+            _raq_additive,
+            _make_raq_additive(
+                getattr(_RustArrayQuantity, _raq_additive), _raq_additive
+            ),
+        )
 
     def _make_raq_binop_fast(orig: Any, method_name: str) -> Any:
         # mul/div have a fast Rust path for scalar/ndarray/quantity operands; only
