@@ -24,14 +24,14 @@ repos:
 
       - id: ruff-check
         name: ruff check
-        entry: ruff check python/ tests/
+        entry: ruff check python/ tests/ examples/
         language: system
         always_run: true
         pass_filenames: false
 
       - id: ruff-format
         name: ruff format
-        entry: ruff format --check python/ tests/
+        entry: ruff format --check python/ tests/ examples/
         language: system
         always_run: true
         pass_filenames: false

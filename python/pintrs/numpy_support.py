@@ -1591,10 +1591,11 @@ if has_numpy:
     #
     # These are dispatched for ArrayQuantity (Python), RustArrayQuantity,
     # and Quantity (scalar) inputs uniformly.
+    # The argument-count exemptions preserve NumPy's positional signatures.
     # ------------------------------------------------------------------
 
     @implements(np.linspace)
-    def _linspace_impl(  # noqa: PLR0913
+    def _linspace_impl(  # noqa: PLR0913, PLR0917
         start: Any,
         stop: Any,
         num: int = 50,
@@ -1638,7 +1639,7 @@ if has_numpy:
         return _make_result(result, out_unit, reg)
 
     @implements(np.logspace)
-    def _logspace_impl(  # noqa: PLR0913
+    def _logspace_impl(  # noqa: PLR0913, PLR0917
         start: Any,
         stop: Any,
         num: int = 50,
@@ -1657,7 +1658,7 @@ if has_numpy:
         return np.logspace(start_mag, stop_mag, num, endpoint, base, dtype, axis)
 
     @implements(np.geomspace)
-    def _geomspace_impl(  # noqa: PLR0913
+    def _geomspace_impl(  # noqa: PLR0913, PLR0917
         start: Any,
         stop: Any,
         num: int = 50,
@@ -1692,7 +1693,7 @@ if has_numpy:
         return _make_result(result, unit, reg)
 
     @implements(np.full_like)
-    def _full_like_impl(  # noqa: PLR0913
+    def _full_like_impl(  # noqa: PLR0913, PLR0917
         a: Any,
         fill_value: Any,
         dtype: Any = None,
@@ -2273,7 +2274,7 @@ if has_numpy:
         return _make_result(result, _out_unit(var_units[0] if var_units else None), reg)
 
     @implements(np.interp)
-    def _interp_impl(  # noqa: PLR0913
+    def _interp_impl(  # noqa: PLR0913, PLR0917
         x: Any,
         xp: Any,
         fp: Any,

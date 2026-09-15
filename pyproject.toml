@@ -39,6 +39,7 @@ module-name = "pintrs._core"
 python-source = "python"
 
 [tool.ruff]
+required-version = "==0.16.7"
 target-version = "py39"
 line-length = 88
 

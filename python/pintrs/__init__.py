@@ -22,7 +22,8 @@ from pintrs._core import (
 from pintrs._core import DimensionalityError as _RustDimensionalityError
 
 
-def _dim_error_init(  # noqa: PLR0913
+# Preserve Pint's positional exception-constructor signature.
+def _dim_error_init(  # noqa: PLR0913, PLR0917
     self: _RustDimensionalityError,
     units1: object = "",
     units2: object = "",

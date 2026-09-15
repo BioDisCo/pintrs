@@ -133,16 +133,16 @@ jobs:
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
 
       - name: Install dependencies
-        run: pip install maturin ruff mypy pyright numpy Babel pandas matplotlib
+        run: pip install maturin ruff==0.16.7 mypy pyright numpy Babel pandas matplotlib
 
       - name: Build extension
         run: maturin develop --release
 
       - name: Ruff check
-        run: ruff check python/ tests/
+        run: ruff check python/ tests/ examples/
 
       - name: Ruff format check
-        run: ruff format --check python/ tests/
+        run: ruff format --check python/ tests/ examples/
 
       - name: Mypy
         run: mypy python/pintrs/

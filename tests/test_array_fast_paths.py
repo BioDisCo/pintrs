@@ -63,6 +63,7 @@ def test_addition_rejects_incompatible_dimensions(ureg: UnitRegistry) -> None:
     ],
 )
 def test_batch_conversion_physical_values(
+    *,
     ureg: UnitRegistry,
     layout: str,
     src: str,

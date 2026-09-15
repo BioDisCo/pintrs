@@ -367,6 +367,7 @@ class TestOffsetConversion:
     )
     def test_offset_conversion(
         self,
+        *,
         ureg: UnitRegistry,
         non_int_type: NonIntType,
         value: str,
