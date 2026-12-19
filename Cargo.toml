@@ -8,8 +8,15 @@ description = "Fast Rust-based Python extension for physical unit manipulation"
 name = "pintrs"
 crate-type = ["cdylib"]
 
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[build-dependencies]
+pyo3-build-config = { version = "0.25", features = ["resolve-config"] }
+
 [dependencies]
-pyo3 = { version = "0.25", features = ["extension-module"] }
+# Maturin enables extension-module for wheels. Native tests link libpython.
+pyo3 = "0.25"
 numpy = "0.25"
 indexmap = "2"
 once_cell = "1"
