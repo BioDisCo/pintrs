@@ -27,6 +27,18 @@ time = 2 * ureg.hour
 speed = (distance / time).to("m/s")
 ```
 
+## Unit expressions and definitions
+
+Use `ureg.Quantity("2 hour")` for a reading or
+`ureg.define("double_hour = 2 * hour")` for a new unit.
+A unit argument such as the target of `.to(...)` must have a numeric
+coefficient of one. For example, `(2 * hour) / 2` is valid.
+`ureg.Quantity(1, "2 * hour")` raises `DefinitionSyntaxError`.
+
+For new definitions, `ureg.define(...)` stops at the first malformed
+numeric field or failed unit registration and keeps earlier registrations.
+`ureg.load_definitions(...)` skips those failures.
+
 ## How much faster?
 
 Measured on 2026-09-15 on an Intel Core i5-12600K (Linux x86_64), with Python 3.13.5,
@@ -59,6 +71,21 @@ and dependency versions. Run `python examples/benchmark.py` to reproduce.
 | Addition | 1.76 us | 6.26 us | **3.6x** |
 | Temperature conversion (°C → K) | 1.77 us | 16.00 us | **9.0x** |
 | Logarithmic conversion (dBm → W) | 10.21 us | 23.12 us | **2.3x** |
+
+## Verification
+
+The [Lean proofs](lean/README.md) read Rust and Python source, including
+the PyO3 calls behind quantity construction and conversion. They cover
+unit algebra, conservation of physical values, comparison and hashing,
+and failures during in-place conversion. They also cover registry startup,
+context rollback after an unknown name, and unit conversion for pandas
+columns and fill values. Further results cover generic numeric types,
+measurement uncertainty, and unit exponents for masked products.
+The [source inventory](lean/inventory.md) links every production function
+to its proof modules. Coverage ranges from constraints on returns and
+writes to conservation theorems under exact arithmetic. The [native Rust tests](tests/native/)
+include PyO3 and NumPy paths. The [Python regressions](tests/test_conversion_invariants.py)
+exercise the compiled extension through the public API.
 
 ## Something not working?
 
