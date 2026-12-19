@@ -4,6 +4,8 @@ If you like [`pint`](https://pint.readthedocs.io/) but wish it were faster, `pin
 
 ## Installation
 
+Version 0.5.0 requires Python 3.11 or later. For Python 3.9 or 3.10, use `pintrs<0.5`.
+
 ```bash
 pip install pintrs
 ```
@@ -41,36 +43,38 @@ numeric field or failed unit registration and keeps earlier registrations.
 
 ## How much faster?
 
-Measured on 2026-09-15 on an Intel Core i5-12600K (Linux x86_64), with Python 3.13.5,
-pintrs 0.4.6 built in release mode, pint 0.26.1, and NumPy 2.4.3.
-Results are the best of five runs of 10,000 operations with warm unit caches;
-registry construction and array setup are excluded. Timings vary by machine
-and dependency versions. Run `python examples/benchmark.py` to reproduce.
+Measured on 2026-12-19 with the pintrs 0.5.0 release wheel, Pint 0.26.1,
+NumPy 2.4.3 and Python 3.13.5 on an Intel Core i5-12600K (Linux x86_64).
+Both libraries ran on the same performance core. Each time is the best of
+five runs of 10,000 operations, excluding registry construction and array
+setup. Speedups use unrounded timings. Results vary by machine and dependency
+versions. Run `python examples/benchmark.py` to reproduce the comparison.
+On this machine the command was `taskset -c 4 python examples/benchmark.py`.
 
 **Scalar operations:**
 
 | Operation | pintrs | pint | Speedup |
 |---|--:|--:|--:|
-| Quantity from string (`"9.81 m/s**2"`) | 0.46 us | 66.86 us | **146.3x** |
-| Conversion (km → m) | 0.28 us | 8.76 us | **31.0x** |
-| Multiply by scalar | 0.27 us | 6.27 us | **23.2x** |
-| Quantity creation | 0.34 us | 4.35 us | **12.7x** |
-| To base units | 0.25 us | 7.26 us | **28.9x** |
-| Addition (same units) | 0.66 us | 5.64 us | **8.5x** |
-| Multiply quantities | 0.72 us | 6.02 us | **8.4x** |
-| Parse units (`"kg * m / s ** 2"`) | 0.36 us | 2.14 us | **6.0x** |
+| Quantity from string (`"9.81 m/s**2"`) | 0.73 us | 91.67 us | **125.3x** |
+| Conversion (km → m) | 0.54 us | 14.66 us | **27.3x** |
+| Multiply by scalar | 0.50 us | 8.17 us | **16.3x** |
+| Quantity creation | 0.67 us | 7.62 us | **11.4x** |
+| To base units | 0.26 us | 11.82 us | **46.1x** |
+| Addition (same units) | 1.16 us | 9.62 us | **8.3x** |
+| Multiply quantities | 1.23 us | 9.79 us | **8.0x** |
+| Parse units (`"kg * m / s ** 2"`) | 0.57 us | 3.37 us | **5.9x** |
 
 **NumPy arrays (1000 float64 elements, created with `ureg.Quantity`):**
 
 | Operation | pintrs | pint | Speedup |
 |---|--:|--:|--:|
-| Conversion (m → km) | 1.11 us | 9.40 us | **8.5x** |
-| Sum | 1.10 us | 20.82 us | **19.0x** |
-| Create | 1.07 us | 4.34 us | **4.0x** |
-| Multiply by scalar | 1.25 us | 7.32 us | **5.8x** |
-| Addition | 1.76 us | 6.26 us | **3.6x** |
-| Temperature conversion (°C → K) | 1.77 us | 16.00 us | **9.0x** |
-| Logarithmic conversion (dBm → W) | 10.21 us | 23.12 us | **2.3x** |
+| Conversion (m → km) | 1.95 us | 10.32 us | **5.3x** |
+| Sum | 2.03 us | 22.67 us | **11.2x** |
+| Create | 2.29 us | 8.00 us | **3.5x** |
+| Multiply by scalar | 2.19 us | 12.31 us | **5.6x** |
+| Addition | 1.73 us | 6.67 us | **3.9x** |
+| Temperature conversion (°C → K) | 1.77 us | 17.29 us | **9.7x** |
+| Logarithmic conversion (dBm → W) | 15.51 us | 27.56 us | **1.8x** |
 
 ## Verification
 
