@@ -86,13 +86,13 @@ class TestLogConversions:
             (30, 1000.0),
             (-10, 0.1),
             (-20, 0.01),
-            (3, pytest.approx(2.0, rel=0.01)),
-            (6, pytest.approx(4.0, rel=0.01)),
+            (3, 1.9952623149688795),
+            (6, 3.9810717055349722),
         ],
     )
     def test_dB_parametrized(self, db_val: float, expected_linear: float) -> None:
         lq = LogarithmicQuantity(db_val, "dB")
-        assert lq.to_linear() == pytest.approx(expected_linear, rel=0.02)
+        assert lq.to_linear() == pytest.approx(expected_linear, rel=1e-12)
 
 
 class TestLogFromLinear:

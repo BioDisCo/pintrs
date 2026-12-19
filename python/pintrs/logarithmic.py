@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from pintrs._core import UnitRegistry
 
-_EQ_TOLERANCE = 1e-10
+_NEPER_TO_DECIBEL = 20.0 / math.log(10.0)
 
 
 class LogarithmicQuantity:
@@ -236,32 +236,44 @@ class LogarithmicQuantity:
             self._registry,
         )
 
+    def _comparison_key(self) -> tuple[bool, float]:
+        """Normalize ratios to dB and absolute powers to dBW without exponentiating."""
+        if self._units == "Np":
+            return False, self._magnitude * _NEPER_TO_DECIBEL
+        level = self._magnitude * (10.0 / self._LOG_FACTOR[self._units])
+        reference = self._REFERENCE_POWER.get(self._units)
+        if reference is None:
+            return False, level
+        return True, level + 10.0 * math.log10(reference[0])
+
     def __eq__(self, other: object) -> bool:
         if isinstance(other, LogarithmicQuantity):
-            if other._units != self._units:
-                other = other.to(self._units)
-            return abs(self._magnitude - other._magnitude) < _EQ_TOLERANCE
+            return self._comparison_key() == other._comparison_key()
         return NotImplemented
 
+    def _ordered_pair(self, other: LogarithmicQuantity) -> tuple[float, float]:
+        absolute, left = self._comparison_key()
+        other_absolute, right = other._comparison_key()
+        if absolute != other_absolute:
+            msg = "Cannot order a relative level and an absolute power"
+            raise TypeError(msg)
+        return left, right
+
     def __lt__(self, other: LogarithmicQuantity) -> bool:
-        if other._units != self._units:
-            other = other.to(self._units)
-        return self._magnitude < other._magnitude
+        left, right = self._ordered_pair(other)
+        return left < right
 
     def __le__(self, other: LogarithmicQuantity) -> bool:
-        if other._units != self._units:
-            other = other.to(self._units)
-        return self._magnitude <= other._magnitude
+        left, right = self._ordered_pair(other)
+        return left <= right
 
     def __gt__(self, other: LogarithmicQuantity) -> bool:
-        if other._units != self._units:
-            other = other.to(self._units)
-        return self._magnitude > other._magnitude
+        left, right = self._ordered_pair(other)
+        return left > right
 
     def __ge__(self, other: LogarithmicQuantity) -> bool:
-        if other._units != self._units:
-            other = other.to(self._units)
-        return self._magnitude >= other._magnitude
+        left, right = self._ordered_pair(other)
+        return left >= right
 
     def __hash__(self) -> int:
-        return hash((round(self._magnitude, 10), self._units))
+        return hash(self._comparison_key())

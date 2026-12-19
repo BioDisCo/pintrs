@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 try:
     import numpy as np
-    import pandas as pd  # type: ignore[import-untyped]  # noqa: F401
+    import pandas as pd  # type: ignore[import-untyped]
     from pandas.api.extensions import (  # type: ignore[import-untyped]
         ExtensionArray,
         ExtensionDtype,
@@ -196,14 +196,11 @@ if has_pandas:
             allow_fill: bool = False,
             fill_value: Any = None,
         ) -> PintArray:
-            if allow_fill:
-                fill = float("nan") if fill_value is None else float(fill_value)
-                data = np.array(
-                    [self._data[i] if i >= 0 else fill for i in indices],
-                    dtype=float,
-                )
-            else:
-                data = self._data[np.asarray(indices)]
+            if allow_fill and hasattr(fill_value, "magnitude"):
+                fill_value = fill_value.to(self.units).magnitude
+            data = pd.api.extensions.take(
+                self._data, indices, allow_fill=allow_fill, fill_value=fill_value
+            )
             return PintArray(data, dtype=self._dtype)
 
         def copy(self) -> PintArray:

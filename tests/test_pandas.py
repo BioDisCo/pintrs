@@ -197,3 +197,40 @@ class TestPintArrayOffsetLogConversion:
     def test_to_ordinary_unaffected(self, ureg: UnitRegistry) -> None:
         arr = PintArray([1.0, 2.0], dtype=PintDtype("km", ureg)).to("m")
         np.testing.assert_allclose(np.asarray(arr._data, dtype=float), [1000.0, 2000.0])
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "value", "expected"),
+    [
+        ("centimeter", "meter", 150.0, 1.5),
+        ("degC", "kelvin", 0.0, 273.15),
+        ("dBm", "watt", 30.0, 1.0),
+    ],
+)
+def test_reindex_converts_quantity_fill(
+    ureg: UnitRegistry, source: str, target: str, value: float, expected: float
+) -> None:
+    """Filling a missing label converts the supplied quantity to column units."""
+    data = PintArray([2.0, 3.0], dtype=PintDtype(target, ureg))
+    result = pd.Series(data).reindex(
+        [1, 3, 0, 4], fill_value=ureg.Quantity(value, source)
+    )
+    np.testing.assert_allclose(np.asarray(result.array), [3.0, expected, 2.0, expected])
+    assert result.dtype == data.dtype
+    assert result.dtype.registry is ureg
+
+
+def test_take_distinguishes_fill_from_negative_indices(ureg: UnitRegistry) -> None:
+    """Only -1 denotes a missing entry in fill mode."""
+    data = PintArray([2.0, 3.0], dtype=PintDtype("meter", ureg))
+    np.testing.assert_array_equal(np.asarray(data.take([-2, -1])), [2.0, 3.0])
+    with pytest.raises(ValueError, match="indices"):
+        data.take([-2], allow_fill=True)
+
+
+def test_reindex_rejects_incompatible_fill(ureg: UnitRegistry) -> None:
+    """A failed fill must leave the existing records unchanged."""
+    data = PintArray([2.0], dtype=PintDtype("meter", ureg))
+    with pytest.raises(DimensionalityError):
+        pd.Series(data).reindex([0, 1], fill_value=ureg.Quantity(5, "second"))
+    np.testing.assert_array_equal(np.asarray(data), [2.0])

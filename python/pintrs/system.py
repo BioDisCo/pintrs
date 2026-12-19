@@ -89,17 +89,14 @@ class System:
             src_units: Source unit string.
 
         Returns:
-            Tuple of (converted_magnitude, target_unit_string).
-
-        Raises:
-            KeyError: If no preferred unit is defined for the dimension.
+            The converted magnitude and target unit, or the unchanged input
+            when the system has no preferred unit for this dimension.
         """
         dim = ureg.get_dimensionality(src_units)
         target = self._rules.get(str(dim))
         if target is None:
             return value, src_units
-        factor = ureg._get_conversion_factor(src_units, target)
-        return value * factor, target
+        return ureg.convert(value, src_units, target), target
 
     def __repr__(self) -> str:
         return f"<System('{self.name}', {len(self._rules)} rules)>"

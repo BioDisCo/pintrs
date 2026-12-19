@@ -8,6 +8,7 @@ __array_ufunc__ for transparent numpy integration.
 
 from __future__ import annotations
 
+import math
 import operator
 from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar
 
@@ -131,6 +132,11 @@ if has_numpy:
     ) -> Any:
         if src_unit is None or src_unit == dst_unit or registry is None:
             return mag
+        if registry._is_non_multiplicative(src_unit) or registry._is_non_multiplicative(
+            dst_unit
+        ):
+            quantity = ArrayQuantity(np.asarray(mag), src_unit, registry)
+            return quantity._convert_magnitude(dst_unit)
         factor = registry._get_conversion_factor(src_unit, dst_unit)
         if isinstance(mag, (list, tuple)):
             mag = np.asarray(mag, dtype=float)
@@ -372,33 +378,25 @@ if has_numpy:
             if reg._is_non_multiplicative(src) or reg._is_non_multiplicative(target):
                 mag = np.asarray(self._magnitude)
                 if np.iscomplexobj(mag):
-                    return self._convert_complex(mag, src, target)
+                    if mag.dtype.itemsize > np.dtype(np.complex128).itemsize:
+                        return self._sampled_complex_conversion(mag, src, target)
+                    try:
+                        converted: NDArray[Any] = reg._convert_complex_array(
+                            np.asarray(mag, dtype=np.complex128), src, target
+                        )
+                    except DimensionalityError:
+                        return self._sampled_complex_conversion(mag, src, target)
+                    return converted.astype(mag.dtype, copy=False)
                 return _convert_real_magnitude(mag, src, target, reg)
-            return self._magnitude * reg._get_conversion_factor(src, target)
+            scaled: NDArray[Any] = self._magnitude * reg._get_conversion_factor(
+                src, target
+            )
+            return scaled
 
-        def _convert_complex(
+        def _sampled_complex_conversion(
             self, mag: NDArray[Any], src: str, target: str
         ) -> NDArray[Any]:
-            """Apply an offset/log conversion to a complex magnitude.
-
-            The scalar ``Quantity.to`` path is real-only, so reconstruct the
-            conversion's closed form from real samples and apply it to the
-            complex array. The form is chosen from unit metadata, not from the
-            sampled curvature, so it never misclassifies:
-
-            - neither side logarithmic -> affine ``f(x) = a + b*x`` (offset and
-              ordinary units, including ``degC`` -> ``degF`` and ``dBW`` ->
-              ``dBm`` which are both affine);
-            - source logarithmic, target not -> exponential ``f(x) = c*r**x``
-              (e.g. ``dBW`` -> ``W``);
-            - target logarithmic, source not -> logarithmic ``f(x) = p + q*ln(x)``
-              (e.g. ``W`` -> ``dBW``).
-
-            This matches pint's element-wise complex behaviour for every
-            built-in unit. The exponential form reconstructs its ratio from real
-            samples, so a contrived log unit with an extreme ``logfactor`` (no
-            real unit has one) can differ from pint in the last few digits.
-            """
+            """Keep extended precision and cross-dimensional contexts in NumPy."""
             reg = self._registry
 
             def sample(x: float) -> float:
@@ -409,15 +407,23 @@ if has_numpy:
             if src_log == target_log:
                 # Affine: f(x) = f(0) + (f(1) - f(0)) * x.
                 c0 = sample(0.0)
-                return (sample(1.0) - c0) * mag + c0
+                affine: NDArray[Any] = (sample(1.0) - c0) * mag + c0
+                return affine
+            if reg._is_non_multiplicative(src) and reg._is_non_multiplicative(target):
+                # The offset must act on the linear reference, outside the log.
+                _, root = reg._get_root_units(src)
+                linear = self._sampled_complex_conversion(mag, src, root)
+                return self._sampled_complex_conversion(linear, root, target)
             if src_log:
                 # Exponential: f(x) = f(0) * (f(1) / f(0)) ** x.
                 c0 = sample(0.0)
-                return c0 * (sample(1.0) / c0) ** mag
+                exponential: NDArray[Any] = c0 * (sample(1.0) / c0) ** mag
+                return exponential
             # Logarithmic: f(x) = f(1) + (f(e) - f(1)) * ln(x).
             f1 = sample(1.0)
             log_mag: NDArray[Any] = np.log(mag)
-            return f1 + (sample(float(np.e)) - f1) * log_mag
+            level: NDArray[Any] = f1 + (sample(float(np.e)) - f1) * log_mag
+            return level
 
         def _ensure_multiplicative(self, *operands: str | None) -> None:
             """Raise OffsetUnitCalculusError if self or any operand has a
@@ -440,9 +446,11 @@ if has_numpy:
 
         def ito(self, units: Any) -> None:
             u = self._coerce_units(units)
-            self._magnitude = self._convert_magnitude(u)
+            converted = self._convert_magnitude(u)
+            unit = self._registry.Unit(u)
+            self._magnitude = converted
             self._units_str = u
-            self._unit_obj = self._registry.Unit(u)
+            self._unit_obj = unit
 
         def to_base_units(self) -> ArrayQuantity:
             _factor, unit_str = self._registry._get_root_units(self._units_str)
@@ -556,8 +564,11 @@ if has_numpy:
                 self._registry,
             )
 
-        def prod(self, axis: int | None = None) -> Any:
-            return self._magnitude.prod(axis=axis)
+        def prod(self, axis: int | tuple[int, ...] | None = None) -> Any:
+            """Multiply magnitudes and units across the selected dimensions."""
+            if self._units_str == "dimensionless":
+                return self._magnitude.prod(axis=axis)
+            return _prod_impl(self, axis)
 
         def tolist(self) -> list[float]:
             return list(self._magnitude.tolist())
@@ -713,7 +724,8 @@ if has_numpy:
 
         def _bare_base_magnitude(self) -> NDArray[Any]:
             """Magnitude in base (dimensionless) units, for mixing with a bare number."""
-            return self._magnitude * self._dimensionless_factor()
+            scaled: NDArray[Any] = self._magnitude * self._dimensionless_factor()
+            return scaled
 
         def _bare_compare_magnitude(self, mag: NDArray[Any] | float) -> NDArray[Any]:
             """LHS magnitude for comparing against a bare number.
@@ -1071,7 +1083,8 @@ if has_numpy:
             mag, units = self._get_other_mag_and_units(other)
             if units is None:
                 return op(self._bare_compare_magnitude(mag), mag)
-            return op(self._magnitude, self._align_to_self(mag, units))
+            aligned = _convert_mag(mag, units, self._units_str, self._registry)
+            return op(self._magnitude, aligned)
 
         def __lt__(self, other: ArrayQuantity | ScalarQuantity | float) -> Any:
             return self._order(other, operator.lt)
@@ -1187,7 +1200,6 @@ if has_numpy:
         def _check_additive_compat(
             self,
             ufunc: np.ufunc,
-            inputs: tuple[Any, ...],
             processed: list[NDArray[Any] | float],
             input_units: list[Unit | None],
         ) -> list[NDArray[Any] | float]:
@@ -1218,11 +1230,9 @@ if has_numpy:
                     msg = f"Cannot convert from '{unit}' to '{base_unit}'"
                     raise DimensionalityError(msg)
                 if str(unit) != str(base_unit):
-                    inp = inputs[idx]
-                    if isinstance(inp, ArrayQuantity):
-                        result[idx] = inp.to(str(base_unit))._magnitude
-                    elif isinstance(inp, ScalarQuantity):
-                        result[idx] = inp.to(str(base_unit)).magnitude
+                    result[idx] = _convert_mag(
+                        processed[idx], str(unit), str(base_unit), self._registry
+                    )
 
             bare_indices = [i for i, u in enumerate(input_units) if u is None]
             if bare_indices and ufunc in self._BARE_STRICT_UFUNCS:
@@ -1402,7 +1412,6 @@ if has_numpy:
 
             processed = self._check_additive_compat(
                 ufunc,
-                inputs,
                 processed,
                 input_units,
             )
@@ -2475,19 +2484,42 @@ if has_numpy:
 
         implements(_nanquantile)(_nanquantile_impl)
 
-    # np.prod — units change per element; reject dimensioned input like cumprod
+    def _product_unit(registry: Any, unit: str, mag: NDArray[Any], axis: Any) -> str:
+        if axis is None:
+            count = mag.size
+        elif isinstance(axis, tuple):
+            count = math.prod([mag.shape[i] for i in axis])
+        else:
+            count = mag.shape[axis]
+        return str(registry.Unit(unit) ** count)
+
+    def _masked_product_unit(
+        registry: Any, unit: str, mag: NDArray[Any], axis: Any, where: Any
+    ) -> str:
+        mask = np.broadcast_to(where, mag.shape)
+        counts = np.asarray(np.count_nonzero(mask, axis=axis))
+        if counts.size == 0:
+            return _product_unit(registry, unit, mag, axis)
+        count = int(counts.flat[0])
+        if not np.all(np.equal(counts, count)):
+            msg = "Masked products would require different unit powers in one array"
+            raise ValueError(msg)
+        return str(registry.Unit(unit) ** count)
+
     @implements(np.prod)
     def _prod_impl(a: Any, axis: Any = None, *args: Any, **kwargs: Any) -> Any:
         unit = _unit_str_of(a)
         mag = np.asarray(_mag_of(a))
-        result = np.prod(mag, axis, *args, **kwargs)
         if unit is None:
-            return result
+            return np.prod(mag, axis, *args, **kwargs)
         reg = _registry_of(a) or _first_registry(a)
-        # Each factor multiplies the unit, so the product carries ``unit ** n``
-        # where n is the number of elements reduced (pint parity).
-        n = int(mag.size if axis is None else mag.shape[axis])
-        return _make_result(result, str(reg.Unit(unit) ** n), reg)
+        # Reject incompatible powers before NumPy can mutate an out buffer.
+        if "where" in kwargs and unit not in ("", "dimensionless"):
+            out_unit = _masked_product_unit(reg, unit, mag, axis, kwargs["where"])
+        else:
+            out_unit = _product_unit(reg, unit, mag, axis)
+        result = np.prod(mag, axis, *args, **kwargs)
+        return _make_result(result, out_unit, reg)
 
     @implements(np.result_type)
     def _result_type_impl(*arrays_and_dtypes: Any) -> Any:

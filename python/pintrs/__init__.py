@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import math
+import operator
 import sys
 from typing import TYPE_CHECKING
 
@@ -394,16 +396,29 @@ class GenericQuantity:
         return bool(self._unit_obj.dimensionless)
 
     def to(self, units: str) -> GenericQuantity:
-        factor = self._registry._get_conversion_factor(self._units_str, units)
+        if self._units_str == units:
+            return GenericQuantity(self._magnitude, units, self._registry)
         mag_type = type(self._magnitude)
+        if self._registry._is_log_unit(self._units_str) or self._registry._is_log_unit(
+            units
+        ):
+            value = self._registry.convert(
+                float(self._magnitude), self._units_str, units
+            )
+            return GenericQuantity(mag_type(str(value)), units, self._registry)
+        factor = self._registry._get_conversion_factor(self._units_str, units)
         new_mag = self._magnitude * mag_type(str(factor))
+        if self._registry._is_non_multiplicative(
+            self._units_str
+        ) or self._registry._is_non_multiplicative(units):
+            # Keep the reading in its native type, even for an affine change of origin.
+            offset = self._registry.convert(0.0, self._units_str, units)
+            new_mag = new_mag + mag_type(str(offset))
         return GenericQuantity(new_mag, units, self._registry)
 
     def to_base_units(self) -> GenericQuantity:
-        factor, unit_str = self._registry._get_root_units(self._units_str)
-        mag_type = type(self._magnitude)
-        new_mag = self._magnitude * mag_type(str(factor))
-        return GenericQuantity(new_mag, unit_str, self._registry)
+        _, unit_str = self._registry._get_root_units(self._units_str)
+        return self.to(unit_str)
 
     def to_root_units(self) -> GenericQuantity:
         return self.to_base_units()
@@ -512,32 +527,35 @@ class GenericQuantity:
     def __abs__(self) -> GenericQuantity:
         return GenericQuantity(abs(self._magnitude), self._units_str, self._registry)
 
+    def _comparison_key(self) -> tuple[Unit, Any]:
+        base = self.to_base_units()
+        return base._unit_obj, base._magnitude
+
     def __eq__(self, other: object) -> bool:
         if isinstance(other, GenericQuantity):
-            if other._units_str != self._units_str:
-                other = other.to(self._units_str)
-            return bool(self._magnitude == other._magnitude)
+            return self._comparison_key() == other._comparison_key()
         return False
 
-    def __lt__(self, other: Any) -> bool:
+    def _compare(self, other: Any, op: Callable[[Any, Any], bool]) -> bool:
         if isinstance(other, GenericQuantity):
-            if other._units_str != self._units_str:
-                other = other.to(self._units_str)
-            return bool(self._magnitude < other._magnitude)
-        return bool(self._magnitude < other)
+            unit, x = self._comparison_key()
+            other_unit, y = other._comparison_key()
+            if unit != other_unit:
+                raise DimensionalityError(self._units_str, other._units_str)
+            return op(x, y)
+        return op(self._magnitude, other)
+
+    def __lt__(self, other: Any) -> bool:
+        return self._compare(other, operator.lt)
 
     def __le__(self, other: Any) -> bool:
-        return self == other or self < other
+        return self._compare(other, operator.le)
 
     def __gt__(self, other: Any) -> bool:
-        if isinstance(other, GenericQuantity):
-            if other._units_str != self._units_str:
-                other = other.to(self._units_str)
-            return bool(self._magnitude > other._magnitude)
-        return bool(self._magnitude > other)
+        return self._compare(other, operator.gt)
 
     def __ge__(self, other: Any) -> bool:
-        return self == other or self > other
+        return self._compare(other, operator.ge)
 
     def __float__(self) -> float:
         return float(self._magnitude)
@@ -562,7 +580,7 @@ class GenericQuantity:
         return format(q, spec)
 
     def __hash__(self) -> int:
-        return hash((self._magnitude, self._units_str))
+        return hash(self._comparison_key())
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (GenericQuantity, (self._magnitude, self._units_str))
@@ -596,7 +614,15 @@ class Measurement:
             self._value = Quantity(float(value), "dimensionless")
 
         if isinstance(error, Quantity):
-            self._error = abs(error.to(str(self._value.units)).magnitude)
+            src = str(error.units)
+            dst = str(self._value.units)
+            registry = self._value._registry
+            if registry._is_log_unit(src) or registry._is_log_unit(dst):
+                self._error = abs(error.to(dst).magnitude)
+            else:
+                self._error = abs(
+                    error.magnitude * registry._get_conversion_factor(src, dst)
+                )
         else:
             self._error = abs(float(error))
 
@@ -638,7 +664,9 @@ class Measurement:
     def __add__(self, other: Measurement | Quantity | float) -> Measurement:
         if isinstance(other, Measurement):
             new_val = self._value + other._value  # pyright: ignore[reportOperatorIssue]
-            new_err = (self._error**2 + other._error**2) ** 0.5
+            new_err = math.hypot(
+                self._convert_error(new_val.units), other._convert_error(new_val.units)
+            )
             return Measurement(new_val, new_err)
         if isinstance(other, Quantity):
             return Measurement(self._value + other, self._error)  # pyright: ignore[reportOperatorIssue]
@@ -652,7 +680,9 @@ class Measurement:
     def __sub__(self, other: Measurement | Quantity | float) -> Measurement:
         if isinstance(other, Measurement):
             new_val = self._value - other._value  # pyright: ignore[reportOperatorIssue]
-            new_err = (self._error**2 + other._error**2) ** 0.5
+            new_err = math.hypot(
+                self._convert_error(new_val.units), other._convert_error(new_val.units)
+            )
             return Measurement(new_val, new_err)
         if isinstance(other, Quantity):
             return Measurement(self._value - other, self._error)  # pyright: ignore[reportOperatorIssue]
@@ -662,26 +692,26 @@ class Measurement:
 
     def __rsub__(self, other: Quantity | float) -> Measurement:
         if isinstance(other, Quantity):
-            return Measurement(other - self._value, self._error)  # pyright: ignore[reportOperatorIssue]
+            new_val = other - self._value  # pyright: ignore[reportOperatorIssue]
+            return Measurement(new_val, self._convert_error(new_val.units))
         if isinstance(other, (int, float)):
             return Measurement(other - self._value, self._error)  # pyright: ignore[reportOperatorIssue]
         return NotImplemented
 
     def _convert_error(self, target: str | Unit) -> float:
-        """Convert the uncertainty to ``target`` units as a difference.
-
-        The error is a delta, not an absolute value: for offset units (e.g.
-        ``degC`` -> ``kelvin``) only the multiplicative scale applies, never the
-        offset. Converting ``value`` and ``value + error`` as absolutes and
-        taking the difference yields the correct delta in either linear or
-        offset units, matching pint.
-        """
+        """Transform a difference without translating it by an affine offset."""
         src = str(self._value.units)
-        base = self._value.magnitude
-        make = self._value._registry.Quantity
-        hi = make(base + self._error, src).to(target).magnitude
-        lo = make(base, src).to(target).magnitude
-        return abs(hi - lo)
+        dst = str(target)
+        if src == dst:
+            return self._error
+        registry = self._value._registry
+        if registry._is_log_unit(src) or registry._is_log_unit(dst):
+            # A nonlinear scale needs both endpoints of the interval.
+            base = self._value.magnitude
+            hi = registry.Quantity(base + self._error, src).to(dst).magnitude
+            lo = self._value.to(dst).magnitude
+            return abs(hi - lo)
+        return abs(self._error * registry._get_conversion_factor(src, dst))
 
     def to(self, units: str | Unit) -> Measurement:
         """Convert the measurement to other (compatible) units."""
@@ -700,12 +730,13 @@ class Measurement:
     def __mul__(self, other: Measurement | Quantity | float) -> Measurement:
         if isinstance(other, Measurement):
             new_val = self._value * other._value  # pyright: ignore[reportOperatorIssue]
-            rel_err = (self.rel**2 + other.rel**2) ** 0.5
-            new_err = abs(new_val.magnitude) * rel_err
+            new_err = math.hypot(
+                self._error * other.magnitude, self.magnitude * other._error
+            )
             return Measurement(new_val, new_err)
         if isinstance(other, Quantity):
             new_val = self._value * other  # pyright: ignore[reportOperatorIssue]
-            return Measurement(new_val, abs(new_val.magnitude) * self.rel)
+            return Measurement(new_val, self._error * abs(other.magnitude))
         if isinstance(other, (int, float)):
             return Measurement(self._value * other, self._error * abs(other))  # pyright: ignore[reportOperatorIssue]
         return NotImplemented
@@ -716,12 +747,13 @@ class Measurement:
     def __truediv__(self, other: Measurement | Quantity | float) -> Measurement:
         if isinstance(other, Measurement):
             new_val = self._value / other._value  # pyright: ignore[reportOperatorIssue]
-            rel_err = (self.rel**2 + other.rel**2) ** 0.5
-            new_err = abs(new_val.magnitude) * rel_err
+            new_err = math.hypot(self._error, new_val.magnitude * other._error) / abs(
+                other.magnitude
+            )
             return Measurement(new_val, new_err)
         if isinstance(other, Quantity):
             new_val = self._value / other  # pyright: ignore[reportOperatorIssue]
-            return Measurement(new_val, abs(new_val.magnitude) * self.rel)
+            return Measurement(new_val, self._error / abs(other.magnitude))
         if isinstance(other, (int, float)):
             return Measurement(self._value / other, self._error / abs(other))  # pyright: ignore[reportOperatorIssue]
         return NotImplemented
@@ -796,6 +828,11 @@ def make_quantity(
 # --- Monkey-patch UnitRegistry with Python-level methods ---
 
 
+def _denominator_parts(denominator: str) -> list[str]:
+    # The Rust formatter repeats "/" before each denominator factor.
+    return denominator.replace("/", "*").split("*")
+
+
 class _Dimensionality(dict):  # type: ignore[type-arg]
     """Dict-like dimensionality object for pint compatibility.
 
@@ -822,7 +859,7 @@ class _Dimensionality(dict):  # type: ignore[type-arg]
                 self[name] = float(exp)
             else:
                 self[part] = 1.0
-        for part in den.split("*"):
+        for part in _denominator_parts(den):
             if not part or part == "1":
                 continue
             if "^" in part:
@@ -1011,7 +1048,7 @@ if _RustArrayQuantity is not None:
         _method.__name__ = method_name
         return _method
 
-    for _raq_named in ("clip", "dot", "searchsorted", "conjugate", "conj"):
+    for _raq_named in ("clip", "dot", "searchsorted", "conjugate", "conj", "prod"):
         if not hasattr(_RustArrayQuantity, _raq_named):
             setattr(_RustArrayQuantity, _raq_named, _make_raq_method(_raq_named))
 
@@ -1188,25 +1225,19 @@ def _ureg_setup_matplotlib(
     setup_matplotlib(enable)
 
 
-_registry_contexts: dict[int, ActiveContexts] = {}
-_initialized_registries: set[int] = set()
-
-
 def _ensure_registry_initialized(ureg: UnitRegistry) -> None:
     """Lazily register delta units and other extras on a registry."""
-    key = id(ureg)
-    if key not in _initialized_registries:
-        _initialized_registries.add(key)
+    if not ureg._initialized:
         _register_delta_units(ureg)
+        ureg._initialized = True
 
 
 def _get_active_contexts(ureg: UnitRegistry) -> ActiveContexts:
     """Get or create the ActiveContexts for a registry."""
-    key = id(ureg)
-    ctx = _registry_contexts.get(key)
+    ctx = ureg._contexts
     if ctx is None:
         ctx = ActiveContexts()
-        _registry_contexts[key] = ctx
+        ureg._contexts = ctx
     return ctx
 
 
@@ -1490,26 +1521,9 @@ def _quantity_to_with_context(self: Any, units: Any, *contexts: Any) -> Any:
             raise
         if hasattr(result, "to"):
             return result.to(units)
-        base_q = ureg.Quantity(float(result), _base_unit_for_dim(str(dst_dim)))
+        _, base_unit = ureg.get_base_units(units)
+        base_q = ureg.Quantity(float(result), base_unit)
         return _original_quantity_to(base_q, units)
-
-
-def _base_unit_for_dim(dim: str) -> str:
-    """Map a dimensionality string to its SI base unit."""
-    mapping: dict[str, str] = {
-        "[length]": "meter",
-        "[time]": "second",
-        "[mass]": "kilogram",
-        "[temperature]": "kelvin",
-        "[current]": "ampere",
-        "[substance]": "mole",
-        "[luminosity]": "candela",
-        "1 / [time]": "hertz",
-        "[length] ** 2 * [mass] / [time] ** 2": "joule",
-        "[mass] / [current] ** 2 / [time] ** 3": "watt",
-        "[mass] / [length] / [time] ** 2": "pascal",
-    }
-    return mapping.get(dim, "dimensionless")
 
 
 _RustQuantity.to = _quantity_to_with_context  # type: ignore[attr-defined,assignment]
@@ -1531,9 +1545,7 @@ UnitRegistry.parse_units_as_container = _ureg_parse_units_as_container  # type: 
 UnitRegistry.parse_pattern = _ureg_parse_pattern  # type: ignore[attr-defined]
 UnitRegistry.pi_theorem = _ureg_pi_theorem  # type: ignore[attr-defined]
 
-# --- Config flags (per-registry, stored externally) ---
-
-_registry_configs: dict[int, dict[str, Any]] = {}
+# --- Per-registry configuration ---
 
 _DEFAULT_CONFIG: dict[str, Any] = {
     "autoconvert_offset_to_baseunit": False,
@@ -1554,32 +1566,17 @@ _DEFAULT_CONFIG: dict[str, Any] = {
 _CONFIG_KEYS = frozenset(_DEFAULT_CONFIG)
 
 
+def _initial_config(options: dict[str, Any]) -> dict[str, Any]:
+    """Each registry gets its own default list of preprocessors."""
+    return dict(_DEFAULT_CONFIG, preprocessors=[]) | options
+
+
 def _get_config(ureg: UnitRegistry) -> dict[str, Any]:
-    key = id(ureg)
-    cfg = _registry_configs.get(key)
+    cfg = ureg._config
     if cfg is None:
-        cfg = dict(_DEFAULT_CONFIG)
-        cfg["preprocessors"] = []
-        init_kwargs = getattr(ureg, "_init_kwargs", None)
-        if init_kwargs is not None:
-            for k, v in init_kwargs.items():
-                if k in _CONFIG_KEYS:
-                    cfg[k] = v
-        _registry_configs[key] = cfg
-        _update_special_flag(ureg, cfg)
+        cfg = _initial_config(ureg._init_kwargs or {})
+        ureg._config = cfg
     return cfg
-
-
-def _update_special_flag(ureg: UnitRegistry, cfg: dict[str, Any]) -> None:
-    """Update fast-path bypass flag when special Quantity config is active."""
-    has_special = (
-        bool(cfg.get("force_ndarray")) or cfg.get("non_int_type", float) is not float
-    )
-    key = id(ureg)
-    if has_special:
-        _special_qty_registries.add(key)
-    else:
-        _special_qty_registries.discard(key)
 
 
 def _make_config_property(name: str) -> property:
@@ -1589,8 +1586,6 @@ def _make_config_property(name: str) -> property:
     def setter(self: UnitRegistry, value: Any) -> None:
         cfg = _get_config(self)
         cfg[name] = value
-        if name in ("force_ndarray", "non_int_type"):
-            _update_special_flag(self, cfg)
 
     return property(getter, setter)
 
@@ -1626,14 +1621,16 @@ def _is_duck_array(value: Any) -> bool:
     return hasattr(value, "__array_function__") or hasattr(value, "__array_ufunc__")
 
 
-_special_qty_registries: set[int] = set()
-
-
 def _ureg_quantity(self: UnitRegistry, value: Any, units: Any = None) -> Any:  # noqa: PLR0911
     """Create a Quantity, dispatching to ArrayQuantity for array-like inputs."""
     # Fast path: float/int scalar (most common case) -> straight to Rust
     vtype = type(value)
-    if (vtype is float or vtype is int) and id(self) not in _special_qty_registries:
+    cfg = _get_config(self)
+    if (
+        (vtype is float or vtype is int)
+        and not cfg.get("force_ndarray")
+        and cfg.get("non_int_type", float) is float
+    ):
         return self._f64_quantity(
             float(value),
             str(units) if units is not None else None,
@@ -1681,7 +1678,6 @@ def _ureg_quantity(self: UnitRegistry, value: Any, units: Any = None) -> Any:  #
             pass
 
     # force_ndarray: wrap scalar in 0-d array
-    cfg = _get_config(self)
     if cfg.get("force_ndarray"):
         try:
             import numpy as np  # noqa: PLC0415

@@ -224,7 +224,8 @@ class ActiveContexts:
         return list(self._active)
 
     def enable(self, *names: str | Context) -> None:
-        """Enable one or more contexts by name or instance."""
+        """Enable the requested contexts only if every name resolves."""
+        pending = list(self._active)
         for name in names:
             if isinstance(name, Context):
                 ctx: Context = name
@@ -234,8 +235,9 @@ class ActiveContexts:
                     msg = f"Unknown context: {name}"
                     raise KeyError(msg)
                 ctx = found
-            if ctx not in self._active:
-                self._active.append(ctx)
+            if ctx not in pending:
+                pending.append(ctx)
+        self._active = pending
 
     def disable(self, *names: str | Context) -> None:
         """Disable one or more contexts."""
@@ -260,9 +262,9 @@ class ActiveContexts:
         *names: str | Context,
     ) -> Generator[None, None, None]:
         """Context manager that temporarily enables contexts."""
-        prev = list(self._active)
-        self.enable(*names)
+        prev = self._active
         try:
+            self.enable(*names)
             yield
         finally:
             self._active = prev
