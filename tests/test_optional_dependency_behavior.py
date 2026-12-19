@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_import_pintrs_without_numpy_or_pandas() -> None:
@@ -42,9 +38,7 @@ else:
     raise AssertionError("PintDtype should require pandas")
 """
     result = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", script],
-        cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT / "python")},
+        [sys.executable, "-I", "-c", script],
         capture_output=True,
         text=True,
         check=False,
