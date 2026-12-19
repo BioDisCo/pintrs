@@ -1,7 +1,36 @@
-use indexmap::IndexMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Div, Mul};
+
+use indexmap::IndexMap;
+
+#[inline]
+fn display_power(exponent: f64) -> Option<f64> {
+    let power = exponent.abs();
+    if power == 1.0 {
+        None
+    } else {
+        Some(power)
+    }
+}
+
+/// Unit strings are also parsed as conversion targets, so powers must round-trip.
+fn format_unit_power(name: String, exponent: f64) -> String {
+    match display_power(exponent) {
+        Some(power) => format!("{} ** {}", name, power),
+        None => name,
+    }
+}
+
+fn format_product(pos: &[String], neg: &[String]) -> String {
+    if neg.is_empty() {
+        pos.join(" * ")
+    } else if pos.is_empty() {
+        format!("1 / {}", neg.join(" / "))
+    } else {
+        format!("{} / {}", pos.join(" * "), neg.join(" / "))
+    }
+}
 
 /// Stores the product of unit names and their exponents.
 /// e.g. {"meter": 1, "second": -2} represents m/s^2
@@ -11,6 +40,23 @@ pub struct UnitsContainer {
 }
 
 impl UnitsContainer {
+    /// Keep a division before each denominator so left-to-right parsing preserves its sign.
+    pub(crate) fn format_with(&self, name: impl Fn(&str) -> String) -> String {
+        if self.inner.is_empty() {
+            return "dimensionless".to_string();
+        }
+
+        let mut pos: Vec<_> = self.inner.iter().filter(|(_, &v)| v > 0.0).collect();
+        let mut neg: Vec<_> = self.inner.iter().filter(|(_, &v)| v < 0.0).collect();
+        pos.sort_by(|a, b| a.0.cmp(b.0));
+        neg.sort_by(|a, b| a.0.cmp(b.0));
+
+        let label = |(k, &v): &(&String, &f64)| format_unit_power(name(k), v);
+        let pos_str: Vec<_> = pos.iter().map(label).collect();
+        let neg_str: Vec<_> = neg.iter().map(label).collect();
+        format_product(&pos_str, &neg_str)
+    }
+
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -52,6 +98,27 @@ impl UnitsContainer {
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (&String, &f64)> {
         self.inner.iter()
+    }
+
+    /// Use a deterministic multiplication order for compound quantity keys.
+    pub(crate) fn ordered(&self) -> Self {
+        let mut inner = self.inner.clone();
+        inner.sort_keys();
+        Self { inner }
+    }
+
+    /// Identify an unpowered singleton whose cached entry can be used directly.
+    #[inline]
+    pub(crate) fn single_name(&self) -> Option<&str> {
+        if self.len() != 1 {
+            return None;
+        }
+        let (name, &exp) = self.iter().next()?;
+        if exp == 1.0 {
+            Some(name.as_str())
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -104,16 +171,15 @@ impl Default for UnitsContainer {
 
 impl PartialEq for UnitsContainer {
     fn eq(&self, other: &Self) -> bool {
-        if self.inner.len() != other.inner.len() {
-            return false;
-        }
-        for (k, v) in &self.inner {
-            match other.inner.get(k) {
-                Some(ov) if (v - ov).abs() < f64::EPSILON => {}
-                _ => return false,
-            }
-        }
-        true
+        // Hash uses the complete exponent word. Approximate equality is neither
+        // transitive nor consistent with that key, even for finite exponents.
+        self.inner.len() == other.inner.len()
+            && self.inner.iter().all(|(k, v)| {
+                other
+                    .inner
+                    .get(k)
+                    .is_some_and(|ov| v.to_bits() == ov.to_bits())
+            })
     }
 }
 
@@ -183,39 +249,7 @@ impl UnitsContainer {
 
 impl fmt::Display for UnitsContainer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.inner.is_empty() {
-            return write!(f, "dimensionless");
-        }
-
-        let mut pos: Vec<_> = self.inner.iter().filter(|(_, &v)| v > 0.0).collect();
-        let mut neg: Vec<_> = self.inner.iter().filter(|(_, &v)| v < 0.0).collect();
-        pos.sort_by(|a, b| a.0.cmp(b.0));
-        neg.sort_by(|a, b| a.0.cmp(b.0));
-
-        let fmt_part = |items: &[(&String, &f64)]| -> String {
-            items
-                .iter()
-                .map(|(k, &v)| {
-                    let abs_v = v.abs();
-                    if (abs_v - 1.0).abs() < f64::EPSILON {
-                        k.to_string()
-                    } else if abs_v == abs_v.floor() {
-                        format!("{} ** {}", k, abs_v as i64)
-                    } else {
-                        format!("{} ** {}", k, abs_v)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" * ")
-        };
-
-        if neg.is_empty() {
-            write!(f, "{}", fmt_part(&pos))
-        } else if pos.is_empty() {
-            write!(f, "1 / {}", fmt_part(&neg))
-        } else {
-            write!(f, "{} / {}", fmt_part(&pos), fmt_part(&neg))
-        }
+        f.write_str(&self.format_with(|k| k.to_string()))
     }
 }
 
@@ -250,3 +284,7 @@ mod tests {
         assert_eq!(uc.to_string(), "meter");
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/native/units.rs"]
+mod units_tests;

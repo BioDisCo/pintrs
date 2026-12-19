@@ -5,13 +5,16 @@ mod parser;
 mod registry;
 mod units_container;
 
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
+use numpy::IntoPyArray;
 use once_cell::sync::OnceCell;
 use pyo3::exceptions::{PyTypeError, PyValueError, PyZeroDivisionError};
 use pyo3::prelude::*;
+use pyo3::types::PyFloat;
 
-use errors::PintError;
+use errors::{PintError, PintResult};
 use registry::UnitRegistry as RustRegistry;
 use units_container::UnitsContainer;
 
@@ -75,7 +78,7 @@ pub(crate) trait PintResultExt<T> {
     fn to_py(self) -> PyResult<T>;
 }
 
-impl<T> PintResultExt<T> for errors::PintResult<T> {
+impl<T> PintResultExt<T> for PintResult<T> {
     #[inline]
     fn to_py(self) -> PyResult<T> {
         self.map_err(to_py_err)
@@ -89,6 +92,22 @@ pub(crate) struct PyUnitRegistry {
     pub(crate) inner: SharedRegistry,
     #[pyo3(get)]
     _init_kwargs: Option<PyObject>,
+    // Python object IDs can be reused as soon as the wrapper is dropped.
+    #[pyo3(get, set)]
+    _config: Option<PyObject>,
+    #[pyo3(get, set)]
+    _contexts: Option<PyObject>,
+    #[pyo3(get, set)]
+    _initialized: bool,
+}
+
+impl PyUnitRegistry {
+    fn array_conversion(&self, src: &str, dst: &str) -> PyResult<registry::Conversion> {
+        let mut reg = self.inner.lock().unwrap();
+        let src_units = reg.parse_unit_expr(src).to_py()?;
+        let dst_units = reg.parse_unit_expr(dst).to_py()?;
+        reg.prepare_conversion(&src_units, &dst_units).to_py()
+    }
 }
 
 #[pymethods]
@@ -101,6 +120,9 @@ impl PyUnitRegistry {
         Ok(Self {
             inner: Arc::new(Mutex::new(reg)),
             _init_kwargs: stored,
+            _config: None,
+            _contexts: None,
+            _initialized: false,
         })
     }
 
@@ -210,11 +232,11 @@ impl PyUnitRegistry {
 
     #[pyo3(name = "parse_expression")]
     fn parse_expression(&self, expr: &str) -> PyResult<PyQuantity> {
-        let expr = expr.trim();
-        if expr.is_empty() {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
             return Err(PyValueError::new_err("Cannot parse empty expression"));
         }
-        let (mag, unit_str) = parse_quantity_string(expr);
+        let (mag, unit_str) = parse_quantity_string(trimmed);
         let magnitude: f64 = mag
             .parse()
             .map_err(|_| PyValueError::new_err(format!("Cannot parse magnitude: '{}'", mag)))?;
@@ -254,17 +276,24 @@ impl PyUnitRegistry {
         src: &str,
         dst: &str,
     ) -> PyResult<Bound<'py, numpy::PyArrayDyn<f64>>> {
-        use numpy::IntoPyArray;
-
-        let conversion = {
-            let mut reg = self.inner.lock().unwrap();
-            let src_units = reg.parse_unit_expr(src).to_py()?;
-            let dst_units = reg.parse_unit_expr(dst).to_py()?;
-            reg.prepare_conversion(&src_units, &dst_units).to_py()?
-        };
+        let conversion = self.array_conversion(src, dst)?;
         Ok(magnitude
             .as_array()
             .mapv(|value| conversion.apply(value))
+            .into_pyarray(py))
+    }
+
+    fn _convert_complex_array<'py>(
+        &self,
+        py: Python<'py>,
+        magnitude: numpy::PyReadonlyArrayDyn<'py, numpy::Complex64>,
+        src: &str,
+        dst: &str,
+    ) -> PyResult<Bound<'py, numpy::PyArrayDyn<numpy::Complex64>>> {
+        let conversion = self.array_conversion(src, dst)?;
+        Ok(magnitude
+            .as_array()
+            .mapv(|value| conversion.apply_complex(value))
             .into_pyarray(py))
     }
 
@@ -276,6 +305,11 @@ impl PyUnitRegistry {
             match def {
                 crate::definition::Definition::Unit(u) => {
                     reg.define_unit(&u).to_py()?;
+                }
+                crate::definition::Definition::Invalid(line) => {
+                    return Err(DefinitionSyntaxError::new_err(format!(
+                        "Invalid numeric expression in definition: {line}"
+                    )));
                 }
                 crate::definition::Definition::Prefix(p) => {
                     reg.define_prefix(&p);
@@ -302,9 +336,7 @@ impl PyUnitRegistry {
         Ok(reg.is_non_multiplicative(&uc))
     }
 
-    /// Whether `unit` involves a logarithmic unit (e.g. `dB`, `dBW`). Used by
-    /// the Python layer to classify offset (affine) vs logarithmic conversions
-    /// when applying them to complex magnitudes.
+    /// Whether `unit` involves a logarithmic unit (e.g. `dB`, `dBW`).
     fn _is_log_unit(&self, unit: &str) -> PyResult<bool> {
         let mut reg = self.inner.lock().unwrap();
         let uc = reg.parse_unit_expr(unit).to_py()?;
@@ -399,10 +431,7 @@ impl PyUnitRegistry {
     /// Parse a unit name into (prefix, unit_name, suffix) tuples.
     fn parse_unit_name(&self, name: &str) -> PyResult<Vec<(String, String, String)>> {
         let reg = self.inner.lock().unwrap();
-        let _canonical = match reg.get_canonical_name(name) {
-            Ok(c) => c,
-            Err(e) => return Err(to_py_err(e)),
-        };
+        reg.get_canonical_name(name).to_py()?;
         // Try to detect prefix
         let result = reg.parse_prefix_and_unit(name);
         Ok(result)
@@ -449,7 +478,8 @@ impl PyUnitRegistry {
         let mut names: Vec<String> = reg.get_all_unit_names();
         names.sort();
         let list = pyo3::types::PyList::new(py, names)?;
-        Ok(list.call_method0("__iter__")?.unbind())
+        let iterator = list.call_method0("__iter__")?;
+        Ok(iterator.unbind())
     }
 
     fn __getattr__(slf: &Bound<'_, Self>, name: &str) -> PyResult<PyUnit> {
@@ -598,35 +628,59 @@ impl PyQuantity {
         ensure_units_multiplicative(&reg, units)
     }
 
-    /// Shared body of the ordered comparisons (`<`, `<=`, `>`, `>=`). Another
-    /// quantity is compared in `self`'s units (offset/log-aware via `convert`),
-    /// and a bare number requires `self` to be dimensionless and uses its base
-    /// value. `cmp` is the concrete operator.
+    fn comparison_base(&self) -> PyResult<f64> {
+        let mut reg = self.registry.lock().unwrap();
+        if self.units.len() <= 1 {
+            return reg.reference_value(self.magnitude, &self.units).to_py();
+        }
+        // Binary64 products are order-sensitive even for equal unit maps.
+        let ordered = self.units.ordered();
+        reg.reference_value(self.magnitude, &ordered).to_py()
+    }
+
+    fn comparison_key(&self) -> PyResult<(f64, UnitsContainer)> {
+        let base = self.comparison_base()?;
+        let mut reg = self.registry.lock().unwrap();
+        let dim = reg.get_dimensionality(&self.units).to_py()?;
+        Ok((base, dim))
+    }
+
+    /// Use the same reference values as equality. Python can compare a float
+    /// with a large integer without first rounding the integer to binary64.
     fn compare_ordered(
         &self,
         other: &Bound<'_, PyAny>,
         cmp: fn(f64, f64) -> bool,
+        compare_number: fn(&Bound<'_, PyAny>, &Bound<'_, PyAny>) -> PyResult<bool>,
     ) -> PyResult<bool> {
         if let Ok(other_q) = other.extract::<PyQuantity>() {
-            if self.units == other_q.units {
+            if Arc::ptr_eq(&self.registry, &other_q.registry) && self.units == other_q.units {
                 return Ok(cmp(self.magnitude, other_q.magnitude));
             }
-            let mut reg = self.registry.lock().unwrap();
-            let converted = reg
-                .convert(other_q.magnitude, &other_q.units, &self.units)
-                .to_py()?;
-            Ok(cmp(self.magnitude, converted))
-        } else if let Ok(val) = other.extract::<f64>() {
+            let (left, left_dim) = self.comparison_key()?;
+            let (right, right_dim) = other_q.comparison_key()?;
+            if left_dim != right_dim {
+                return Err(DimensionalityError::new_err(
+                    "Cannot compare quantities of different dimensions",
+                ));
+            }
+            return Ok(cmp(left, right));
+        }
+        if let Ok(val) = other.extract::<f64>() {
+            let (value, dim) = self.comparison_key()?;
+            if dim.is_empty() {
+                return compare_number(PyFloat::new(other.py(), value).as_any(), other);
+            }
             if val == 0.0 {
                 return Ok(cmp(self.magnitude, 0.0));
             }
-            let value = self.dimensionless_value()?;
-            Ok(cmp(value, val))
-        } else {
-            Err(PyTypeError::new_err(
-                "Cannot compare Quantity with non-Quantity",
-            ))
+            return Err(DimensionalityError::new_err(
+                "Cannot compare a dimensioned quantity with a bare number",
+            ));
         }
+        Err(PyTypeError::new_err(
+            "Cannot compare Quantity with non-Quantity",
+        ))
     }
 }
 
@@ -660,8 +714,12 @@ pub(crate) fn registry_pyobject(
     let reg = PyUnitRegistry {
         inner: Arc::clone(registry),
         _init_kwargs: None,
+        _config: None,
+        _contexts: None,
+        _initialized: false,
     };
-    let obj = reg.into_pyobject(py)?.into_any().unbind();
+    let wrapper = reg.into_pyobject(py)?;
+    let obj = wrapper.into_any().unbind();
     let _ = cache.set(obj.clone_ref(py));
     Ok(obj)
 }
@@ -880,78 +938,17 @@ impl PyQuantity {
             (self.magnitude, self.units.clone())
         };
 
-        // Only compact single-unit quantities
-        if units.len() != 1 {
+        if reg.is_non_multiplicative(&units) {
             return Ok(self.rebuild(mag, units));
         }
-
-        let (unit_name, &exp) = units.iter().next().unwrap();
-        if (exp - 1.0).abs() > f64::EPSILON {
-            return Ok(self.rebuild(mag, units));
-        }
-
-        // SI decimal prefixes only (exclude binary kibi/mebi/etc. and oddities like semi/sesqui)
-        static SI_PREFIXES: &[(&str, f64)] = &[
-            ("quecto", 1e-30),
-            ("ronto", 1e-27),
-            ("yocto", 1e-24),
-            ("zepto", 1e-21),
-            ("atto", 1e-18),
-            ("femto", 1e-15),
-            ("pico", 1e-12),
-            ("nano", 1e-9),
-            ("micro", 1e-6),
-            ("milli", 1e-3),
-            ("centi", 1e-2),
-            ("deci", 1e-1),
-            ("deca", 1e1),
-            ("hecto", 1e2),
-            ("kilo", 1e3),
-            ("mega", 1e6),
-            ("giga", 1e9),
-            ("tera", 1e12),
-            ("peta", 1e15),
-            ("exa", 1e18),
-            ("zetta", 1e21),
-            ("yotta", 1e24),
-            ("ronna", 1e27),
-            ("quetta", 1e30),
-        ];
-
-        let abs_mag = mag.abs();
-        if abs_mag == 0.0 {
-            return Ok(self.rebuild(mag, units));
-        }
-
-        let mut best_prefix = "";
-        let mut best_factor: Option<f64> = None;
-
-        for &(prefix_name, prefix_factor) in SI_PREFIXES {
-            let scaled = abs_mag / prefix_factor;
-            if (1.0..1000.0).contains(&scaled) {
-                match best_factor {
-                    None => {
-                        best_prefix = prefix_name;
-                        best_factor = Some(prefix_factor);
-                    }
-                    Some(bf) if prefix_factor > bf => {
-                        best_prefix = prefix_name;
-                        best_factor = Some(prefix_factor);
-                    }
-                    _ => {}
+        if let Some(name) = reg.compact_candidate(mag, &units) {
+            if let Ok(dst) = reg.parse_unit_expr(&name) {
+                if let Ok(value) = reg.convert(mag, &units, &dst) {
+                    return Ok(self.rebuild(value, dst));
                 }
             }
         }
-
-        let best_factor = match best_factor {
-            Some(f) => f,
-            None => return Ok(self.rebuild(mag, units)),
-        };
-
-        let new_unit_name = format!("{}{}", best_prefix, unit_name);
-        let new_mag = mag / best_factor;
-        let new_units = UnitsContainer::from_single(new_unit_name, 1.0);
-        Ok(self.rebuild(new_mag, new_units))
+        Ok(self.rebuild(mag, units))
     }
 
     /// Reduce compound units to their simplest form.
@@ -966,28 +963,27 @@ impl PyQuantity {
     /// Convert to preferred units (list of unit strings).
     #[pyo3(signature = (preferred_units=None))]
     fn to_preferred(&self, preferred_units: Option<Vec<String>>) -> PyResult<PyQuantity> {
+        let preferred = preferred_units.unwrap_or_default();
+        if preferred.is_empty() {
+            return self.to_base_units();
+        }
         let mut reg = self.registry.lock().unwrap();
-        let preferred = match preferred_units {
-            Some(p) if !p.is_empty() => p,
-            _ => {
-                let (factor, root_units) = reg.get_root_units(&self.units).to_py()?;
-                return Ok(self.rebuild(self.magnitude * factor, root_units));
-            }
-        };
         let self_dim = reg.get_dimensionality(&self.units).to_py()?;
-
+        let mut target = None;
         for pref in &preferred {
             let pref_uc = reg.parse_unit_expr(pref).to_py()?;
             let pref_dim = reg.get_dimensionality(&pref_uc).to_py()?;
             if pref_dim == self_dim {
-                let new_mag = reg.convert(self.magnitude, &self.units, &pref_uc).to_py()?;
-                return Ok(self.rebuild(new_mag, pref_uc));
+                target = Some(pref_uc);
+                break;
             }
         }
-
-        // Fall back to base units
-        let (factor, root_units) = reg.get_root_units(&self.units).to_py()?;
-        Ok(self.rebuild(self.magnitude * factor, root_units))
+        if let Some(dst) = target {
+            let new_mag = reg.convert(self.magnitude, &self.units, &dst).to_py()?;
+            return Ok(self.rebuild(new_mag, dst));
+        }
+        drop(reg);
+        self.to_base_units()
     }
 
     #[pyo3(signature = (preferred_units=None))]
@@ -999,20 +995,7 @@ impl PyQuantity {
 
     /// Convert prefixed units to their unprefixed base form.
     fn to_unprefixed(&self) -> PyResult<PyQuantity> {
-        let mut reg = self.registry.lock().unwrap();
-        let mut new_units = UnitsContainer::new();
-        let mut factor = 1.0_f64;
-
-        for (unit_name, &exp) in self.units.iter() {
-            // Try to find the base (unprefixed) unit
-            let (uf, root) = reg
-                .get_root_units(&UnitsContainer::from_single(unit_name.clone(), 1.0))
-                .to_py()?;
-            factor *= uf.powf(exp);
-            new_units = &new_units * &root.pow(exp);
-        }
-
-        Ok(self.rebuild(self.magnitude * factor, new_units))
+        self.to_base_units()
     }
 
     fn ito_unprefixed(&mut self) -> PyResult<()> {
@@ -1186,52 +1169,17 @@ impl PyQuantity {
             reg.format_units(&self.units)
         };
 
-        if spec.is_empty() {
-            return Ok(format!("{} {}", self.magnitude, unit_str));
-        }
-
-        let spec_clean: String = spec.chars().filter(|c| *c != '~').collect();
-
-        // Extract unit format type (last char if it's a letter and not part of float format)
-        let (mag_spec, _unit_fmt) = if spec_clean.ends_with('P')
-            || spec_clean.ends_with('L')
-            || spec_clean.ends_with('H')
-            || spec_clean.ends_with('C')
-            || spec_clean.ends_with('D')
-        {
-            let (m, u) = spec_clean.split_at(spec_clean.len() - 1);
-            (m, u)
-        } else {
-            (spec_clean.as_str(), "D")
-        };
-
-        let mag_str = if mag_spec.is_empty() {
-            format!("{}", self.magnitude)
-        } else {
-            // Use Python's string formatting for magnitude
-            format!("{}", self.magnitude) // Simplified; full impl in Python wrapper
-        };
-
-        Ok(format!("{} {}", mag_str, unit_str))
+        // Python's formatting wrapper handles the magnitude specification.
+        Ok(format!("{} {}", self.magnitude, unit_str))
     }
 
     fn __float__(&self) -> PyResult<f64> {
-        let mut reg = self.registry.lock().unwrap();
-        let dim = reg.get_dimensionality(&self.units).to_py()?;
-        if !dim.is_empty() {
-            return Err(DimensionalityError::new_err(format!(
-                "Cannot convert Quantity with dimensionality {} to float",
-                dim
-            )));
-        }
-        let factor = reg
-            .get_conversion_factor(&self.units, &UnitsContainer::new())
-            .to_py()?;
-        Ok(self.magnitude * factor)
+        self.dimensionless_value()
     }
 
     fn __int__(&self) -> PyResult<i64> {
-        Ok(self.__float__()? as i64)
+        let value = self.__float__()?;
+        Ok(value as i64)
     }
 
     fn __bool__(&self) -> bool {
@@ -1249,7 +1197,7 @@ impl PyQuantity {
     #[pyo3(signature = (ndigits=None))]
     fn __round__(&self, ndigits: Option<i32>) -> PyQuantity {
         let n = ndigits.unwrap_or(0);
-        let factor = 10f64.powi(n);
+        let factor = 10.0_f64.powi(n);
         self.rebuild(
             (self.magnitude * factor).round() / factor,
             self.units.clone(),
@@ -1538,11 +1486,15 @@ impl PyQuantity {
 
     fn __divmod__(&self, other: &Bound<'_, PyAny>) -> PyResult<(PyQuantity, PyQuantity)> {
         // `divmod(q, x) == (q // x, q % x)`, reusing the consistent floor/mod logic.
-        Ok((self.__floordiv__(other)?, self.__mod__(other)?))
+        let quotient = self.__floordiv__(other)?;
+        let remainder = self.__mod__(other)?;
+        Ok((quotient, remainder))
     }
 
     fn __rdivmod__(&self, other: &Bound<'_, PyAny>) -> PyResult<(PyQuantity, PyQuantity)> {
-        Ok((self.__rfloordiv__(other)?, self.__rmod__(other)?))
+        let quotient = self.__rfloordiv__(other)?;
+        let remainder = self.__rmod__(other)?;
+        Ok((quotient, remainder))
     }
 
     fn __pow__(&self, exp: f64, _modulo: Option<u32>) -> PyResult<PyQuantity> {
@@ -1564,35 +1516,24 @@ impl PyQuantity {
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
         if let Ok(other_q) = other.extract::<PyQuantity>() {
-            if self.units == other_q.units {
-                return Ok((self.magnitude - other_q.magnitude).abs()
-                    < f64::EPSILON * self.magnitude.abs().max(1.0));
+            if Arc::ptr_eq(&self.registry, &other_q.registry) && self.units == other_q.units {
+                return Ok(self.magnitude == other_q.magnitude);
             }
-            let mut reg = self.registry.lock().unwrap();
-            // Use the offset/log-aware conversion so e.g. `0 dBW == 1 W`.
-            match reg.convert(other_q.magnitude, &other_q.units, &self.units) {
-                Ok(converted) => Ok((self.magnitude - converted).abs()
-                    < f64::EPSILON * self.magnitude.abs().max(1.0)),
-                Err(_) => Ok(false),
-            }
-        } else if let Ok(val) = other.extract::<f64>() {
-            if self.units.is_empty() {
-                return Ok((self.magnitude - val).abs() < f64::EPSILON * val.abs().max(1.0));
-            }
-            let mut reg = self.registry.lock().unwrap();
-            let dim = reg.get_dimensionality(&self.units).to_py()?;
-            if dim.is_empty() {
-                // Offset/log-aware so e.g. `1 dB == 10**0.1`, matching pint.
-                let converted = reg
-                    .convert(self.magnitude, &self.units, &UnitsContainer::new())
-                    .to_py()?;
-                Ok((converted - val).abs() < f64::EPSILON * val.abs().max(1.0))
-            } else {
-                Ok(false)
-            }
-        } else {
-            Ok(false)
+            // Comparing in one operand's units can produce asymmetric results.
+            // Use each registry's reference magnitude, as in __hash__.
+            let (left, left_dim) = self.comparison_key()?;
+            let (right, right_dim) = other_q.comparison_key()?;
+            return Ok(left_dim == right_dim && left == right);
         }
+        if other.extract::<f64>().is_err() {
+            return Ok(false);
+        }
+        let (value, dim) = self.comparison_key()?;
+        if !dim.is_empty() {
+            return Ok(false);
+        }
+        // Let Python compare integers without rounding them to binary64 first.
+        PyFloat::new(other.py(), value).as_any().eq(other)
     }
 
     fn __ne__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -1600,38 +1541,26 @@ impl PyQuantity {
     }
 
     fn __lt__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        self.compare_ordered(other, |a, b| a < b)
+        self.compare_ordered(other, |a, b| a < b, |a, b| a.lt(b))
     }
 
     fn __le__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        self.compare_ordered(other, |a, b| a <= b)
+        self.compare_ordered(other, |a, b| a <= b, |a, b| a.le(b))
     }
 
     fn __gt__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        self.compare_ordered(other, |a, b| a > b)
+        self.compare_ordered(other, |a, b| a > b, |a, b| a.gt(b))
     }
 
     fn __ge__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        self.compare_ordered(other, |a, b| a >= b)
+        self.compare_ordered(other, |a, b| a >= b, |a, b| a.ge(b))
     }
 
-    fn __hash__(&self) -> PyResult<isize> {
-        let base = self.to_base_units()?;
-        let mut reg = self.registry.lock().unwrap();
-        let dim = reg.get_dimensionality(&base.units).to_py()?;
-        if dim.is_empty() {
-            Ok(base.magnitude.to_bits() as isize)
-        } else {
-            let mut h: u64 = base.magnitude.to_bits();
-            for (k, &v) in base.units.iter() {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                k.hash(&mut hasher);
-                v.to_bits().hash(&mut hasher);
-                h ^= hasher.finish();
-            }
-            Ok(h as isize)
-        }
+    fn __hash__(&self, py: Python<'_>) -> PyResult<isize> {
+        // Dimensionless quantities share keys with Python numbers, including
+        // both signs of zero. Different dimensions may safely collide.
+        let base = self.comparison_base()?;
+        PyFloat::new(py, base).hash()
     }
 
     fn __reduce__(&self) -> PyResult<(PyObject, (f64, String))> {
@@ -1672,6 +1601,15 @@ impl Clone for PyUnit {
 }
 
 impl PyUnit {
+    #[inline]
+    fn propagated_registry(&self, py: Python<'_>) -> OnceCell<PyObject> {
+        let c = OnceCell::new();
+        if let Some(r) = self.cached_registry_obj.get() {
+            let _ = c.set(r.clone_ref(py));
+        }
+        c
+    }
+
     /// Raise `OffsetUnitCalculusError` if these units are non-multiplicative.
     /// Used when a `Unit` is scaled by a number (`degC * 2`), which produces a
     /// `Quantity` and is forbidden by pint for offset/log units.
@@ -1765,46 +1703,36 @@ impl PyUnit {
 
     fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyObject> {
         let py = other.py();
-        let propagate_reg = || -> OnceCell<PyObject> {
-            let c = OnceCell::new();
-            if let Some(r) = self.cached_registry_obj.get() {
-                let _ = c.set(r.clone_ref(py));
-            }
-            c
-        };
         if let Ok(other_u) = other.extract::<PyUnit>() {
-            Ok(PyUnit {
+            let result = PyUnit {
                 units: &self.units * &other_u.units,
                 registry: Arc::clone(&self.registry),
-                cached_registry_obj: propagate_reg(),
+                cached_registry_obj: self.propagated_registry(py),
             }
-            .into_pyobject(py)?
-            .into_any()
-            .unbind())
+            .into_pyobject(py)?;
+            Ok(result.into_any().unbind())
         } else if let Ok(val) = other.extract::<f64>() {
             self.ensure_multiplicative()?;
-            Ok(PyQuantity {
+            let result = PyQuantity {
                 magnitude: val,
                 units: self.units.clone(),
                 registry: Arc::clone(&self.registry),
                 cached_dim: OnceCell::new(),
-                cached_registry_obj: propagate_reg(),
+                cached_registry_obj: self.propagated_registry(py),
             }
-            .into_pyobject(py)?
-            .into_any()
-            .unbind())
+            .into_pyobject(py)?;
+            Ok(result.into_any().unbind())
         } else if let Ok(val) = other.extract::<i64>() {
             self.ensure_multiplicative()?;
-            Ok(PyQuantity {
+            let result = PyQuantity {
                 magnitude: val as f64,
                 units: self.units.clone(),
                 registry: Arc::clone(&self.registry),
                 cached_dim: OnceCell::new(),
-                cached_registry_obj: propagate_reg(),
+                cached_registry_obj: self.propagated_registry(py),
             }
-            .into_pyobject(py)?
-            .into_any()
-            .unbind())
+            .into_pyobject(py)?;
+            Ok(result.into_any().unbind())
         } else {
             Ok(py.NotImplemented())
         }
@@ -1843,7 +1771,6 @@ impl PyUnit {
     }
 
     fn __hash__(&self) -> isize {
-        use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.units.hash(&mut hasher);
         hasher.finish() as isize
@@ -1920,45 +1847,46 @@ pub(crate) fn extract_units_string(obj: &Bound<'_, PyAny>) -> PyResult<String> {
     ))
 }
 
+#[inline]
+fn skip_sign(s: &str) -> &str {
+    if s.starts_with('+') || s.starts_with('-') {
+        return &s[1..];
+    }
+    s
+}
+
+#[inline]
+fn skip_mantissa(s: &str) -> &str {
+    let tail = skip_sign(s).trim_start_matches(|c: char| c.is_ascii_digit());
+    if let Some(fraction) = tail.strip_prefix('.') {
+        return fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    tail
+}
+
+#[inline]
+fn skip_exponent(s: &str) -> &str {
+    if !s.starts_with('e') && !s.starts_with('E') {
+        return s;
+    }
+    // An e can also start a unit, as in "1eV".
+    let digits = skip_sign(&s[1..]);
+    let suffix = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    if digits.len() == suffix.len() {
+        return s;
+    }
+    suffix
+}
+
 fn parse_quantity_string(s: &str) -> (String, &str) {
-    let s = s.trim();
-    let mut split_pos = 0;
-    let chars: Vec<char> = s.chars().collect();
-
-    while split_pos < chars.len() && chars[split_pos].is_whitespace() {
-        split_pos += 1;
+    let text = s.trim();
+    let tail = skip_mantissa(text);
+    if tail.len() == text.len() {
+        return ("1".to_string(), text);
     }
-    if split_pos < chars.len() && (chars[split_pos] == '+' || chars[split_pos] == '-') {
-        split_pos += 1;
-    }
-
-    let mut seen_dot = false;
-    let mut seen_e = false;
-    while split_pos < chars.len() {
-        let c = chars[split_pos];
-        if c.is_ascii_digit() {
-            split_pos += 1;
-        } else if c == '.' && !seen_dot && !seen_e {
-            seen_dot = true;
-            split_pos += 1;
-        } else if (c == 'e' || c == 'E') && !seen_e {
-            seen_e = true;
-            split_pos += 1;
-            if split_pos < chars.len() && (chars[split_pos] == '+' || chars[split_pos] == '-') {
-                split_pos += 1;
-            }
-        } else {
-            break;
-        }
-    }
-
-    if split_pos == 0 {
-        return ("1".to_string(), s);
-    }
-
-    let magnitude: String = chars[..split_pos].iter().collect();
-    let rest = s[magnitude.len()..].trim();
-    (magnitude, rest)
+    let units = skip_exponent(tail);
+    let magnitude = &text[..text.len() - units.len()];
+    (magnitude.to_string(), units.trim())
 }
 
 // --- Module ---
@@ -1992,3 +1920,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/native/bindings.rs"]
+mod bindings_tests;

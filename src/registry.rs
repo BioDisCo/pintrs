@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use numpy::Complex64;
+
 use crate::definition::*;
 use crate::errors::*;
 use crate::parser;
@@ -7,22 +9,31 @@ use crate::units_container::UnitsContainer;
 
 const UNIT_CACHE_MAX: usize = 512;
 
-/// A validated conversion with all unit lookups performed. Keep the arithmetic
-/// order identical for scalar and array values, including offsets and logs.
+/// A validated conversion, shared by scalar and array magnitudes.
 pub(crate) enum Conversion {
     Multiplicative(f64),
-    Offset {
-        src_factor: f64,
-        src_offset: f64,
-        dst_factor: f64,
-        dst_offset: f64,
-    },
-    Logarithmic {
-        src_factor: f64,
-        dst_factor: f64,
-        src_log: Option<(f64, f64)>,
-        dst_log: Option<(f64, f64)>,
-    },
+    ViaRoot { src: Scale, dst: Scale },
+}
+
+/// Each side has its own transform, even when the other side is logarithmic.
+#[derive(Clone, Copy)]
+pub(crate) enum Scale {
+    Linear(f64),
+    Affine(f64, f64),
+    Logarithmic(f64, f64, f64),
+}
+
+impl Scale {
+    #[inline]
+    fn complex_root(self, value: Complex64) -> Complex64 {
+        match self {
+            Self::Linear(factor) => value * factor,
+            Self::Affine(factor, offset) => value * factor + offset,
+            Self::Logarithmic(factor, base, multiplier) => {
+                (value / multiplier * base.ln()).exp() * factor
+            }
+        }
+    }
 }
 
 impl Conversion {
@@ -30,25 +41,50 @@ impl Conversion {
     pub(crate) fn apply(&self, value: f64) -> f64 {
         match *self {
             Self::Multiplicative(factor) => value * factor,
-            Self::Offset {
-                src_factor,
-                src_offset,
-                dst_factor,
-                dst_offset,
-            } => (value * src_factor + src_offset - dst_offset) / dst_factor,
-            Self::Logarithmic {
-                src_factor,
-                dst_factor,
-                src_log,
-                dst_log,
-            } => {
-                let lin = match src_log {
-                    Some((lb, lf)) => src_factor * lb.powf(value / lf),
-                    None => value * src_factor,
+            // The intermediate linear value can overflow or underflow even
+            // when both logarithmic readings are in range.
+            Self::ViaRoot {
+                src: Scale::Logarithmic(sf, sb, sm),
+                dst: Scale::Logarithmic(df, db, dm),
+            } => (value / sm * sb.ln() + (sf.ln() - df.ln())) * dm / db.ln(),
+            Self::ViaRoot { src, dst } => {
+                let root = match src {
+                    Scale::Linear(factor) => value * factor,
+                    Scale::Affine(factor, offset) => value * factor + offset,
+                    Scale::Logarithmic(factor, base, multiplier) => {
+                        factor * base.powf(value / multiplier)
+                    }
                 };
-                match dst_log {
-                    Some((lb, lf)) => lf * (lin / dst_factor).ln() / lb.ln(),
-                    None => lin / dst_factor,
+                match dst {
+                    Scale::Linear(factor) => root / factor,
+                    Scale::Affine(factor, offset) => (root - offset) / factor,
+                    Scale::Logarithmic(factor, base, multiplier) => {
+                        multiplier * (root / factor).ln() / base.ln()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convert a complex reading using the principal logarithm for linear inputs.
+    #[inline]
+    pub(crate) fn apply_complex(&self, value: Complex64) -> Complex64 {
+        match *self {
+            Self::Multiplicative(factor) => value * factor,
+            // Going through exp and log here would wrap the phase and overflow
+            // for large readings even when the answer is representable.
+            Self::ViaRoot {
+                src: Scale::Logarithmic(sf, sb, sm),
+                dst: Scale::Logarithmic(df, db, dm),
+            } => (value / sm * sb.ln() + (sf.ln() - df.ln())) * dm / db.ln(),
+            Self::ViaRoot { src, dst } => {
+                let root = src.complex_root(value);
+                match dst {
+                    Scale::Linear(factor) => root / factor,
+                    Scale::Affine(factor, offset) => (root - offset) / factor,
+                    Scale::Logarithmic(factor, base, multiplier) => {
+                        (root / factor).ln() * multiplier / base.ln()
+                    }
                 }
             }
         }
@@ -73,6 +109,28 @@ pub struct UnitEntry {
     pub logfactor: Option<f64>,
     pub symbol: Option<String>,
     pub aliases: Vec<String>,
+}
+
+impl UnitEntry {
+    #[inline]
+    fn promote_gram(&mut self, kilo_factor: f64) {
+        let power = self.root_units.get("gram");
+        if power == 0.0 {
+            return;
+        }
+
+        // Preserve the order used for display, including compound units.
+        let mut map = indexmap::IndexMap::new();
+        for (unit, &exp) in self.root_units.iter() {
+            if unit == "gram" {
+                map.insert("kilogram".to_string(), exp);
+            } else {
+                map.insert(unit.clone(), exp);
+            }
+        }
+        self.root_units = UnitsContainer::from_map(map);
+        self.factor *= 1.0 / kilo_factor.powf(power);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,46 +179,40 @@ impl UnitRegistry {
             sorted_prefixes: Vec::new(),
         };
 
-        // Load embedded default definitions
-        let default_txt = include_str!("default_en.txt");
-        let constants_txt = include_str!("constants_en.txt");
+        reg.initialize(
+            include_str!("default_en.txt"),
+            include_str!("constants_en.txt"),
+        );
+        Ok(reg)
+    }
 
-        // Parse definitions
-        let mut all_defs = parser::parse_definitions(default_txt);
-
-        // Resolve @import directives
+    fn initialize(&mut self, defaults: &str, constants: &str) {
         let mut resolved = Vec::new();
-        for def in all_defs.drain(..) {
+        for def in parser::parse_definitions(defaults) {
             match def {
                 Definition::Import(ref filename) if filename == "constants_en.txt" => {
-                    let const_defs = parser::parse_definitions(constants_txt);
-                    resolved.extend(const_defs);
+                    resolved.extend(parser::parse_definitions(constants));
                 }
                 _ => resolved.push(def),
             }
         }
 
-        // First pass: register prefixes
         for def in &resolved {
             if let Definition::Prefix(p) = def {
-                reg.add_prefix(p);
+                self.add_prefix(p);
             }
         }
+        self.rebuild_sorted_prefixes();
 
-        // Build sorted prefix list for fast prefix stripping
-        reg.rebuild_sorted_prefixes();
-
-        // Collect unit definitions for multi-pass resolution
         let mut unit_defs = Vec::new();
         let mut alias_defs = Vec::new();
-
         for def in &resolved {
             match def {
                 Definition::Unit(u) => {
                     unit_defs.push(u.clone());
                 }
                 Definition::Dimension(d) => {
-                    reg.dimensions.insert(d.name.clone(), d.relation.clone());
+                    self.dimensions.insert(d.name.clone(), d.relation.clone());
                 }
                 Definition::Alias(a) => {
                     alias_defs.push(a.clone());
@@ -168,50 +220,44 @@ impl UnitRegistry {
                 _ => {}
             }
         }
+        self.raw_unit_defs = unit_defs.clone();
+        self.resolve_all(unit_defs);
+        self.promote_kilogram();
 
-        reg.raw_unit_defs = unit_defs.clone();
+        for alias_def in &alias_defs {
+            if let Some(canonical) = self.name_map.get(&alias_def.name).cloned() {
+                for alias in &alias_def.aliases {
+                    self.register_name(alias, &canonical);
+                }
+            }
+        }
+    }
 
-        // Multi-pass: resolve units (some depend on others not yet defined)
-        let mut remaining = unit_defs;
-        let max_passes = 20;
+    fn resolve_all(&mut self, mut remaining: Vec<UnitDef>) {
+        // Every continuing pass removes at least one unresolved definition.
+        let max_passes = remaining.len();
         for _ in 0..max_passes {
             if remaining.is_empty() {
                 break;
             }
-            let prev_len = remaining.len();
-            let mut unresolved = Vec::new();
-            for def in remaining.drain(..) {
-                match reg.try_add_unit(&def) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        unresolved.push(def);
-                    }
-                }
-            }
-            if unresolved.len() == prev_len {
+            let previous = remaining.len();
+            let unresolved = self.resolve_pass(remaining);
+            if unresolved.len() == previous {
                 break;
             }
             remaining = unresolved;
         }
+    }
 
-        // Promote kilogram to root unit for [mass].
-        // In SI, kilogram (not gram) is the base unit for mass even though
-        // gram is the unprefixed form in the definition file.  Pint applies
-        // the same promotion so that to_base_units() returns kilograms.
-        reg.promote_kilogram();
-
-        // Process aliases
-        for alias_def in &alias_defs {
-            if let Some(canonical) = reg.name_map.get(&alias_def.name).cloned() {
-                for alias in &alias_def.aliases {
-                    reg.name_map.insert(alias.clone(), canonical.clone());
-                    reg.name_map
-                        .insert(format!("{}s", alias), canonical.clone());
-                }
+    fn resolve_pass(&mut self, definitions: Vec<UnitDef>) -> Vec<UnitDef> {
+        let mut unresolved = Vec::new();
+        for def in definitions {
+            let result = self.try_add_unit(&def);
+            if result.is_err() {
+                unresolved.push(def);
             }
         }
-
-        Ok(reg)
+        unresolved
     }
 
     fn add_prefix(&mut self, p: &PrefixDef) {
@@ -298,40 +344,18 @@ impl UnitRegistry {
     /// that occurrences of `gram` in `root_units` are replaced by `kilogram`
     /// with the factor divided by 1000 for each power of gram.
     fn promote_kilogram(&mut self) {
-        let kilo_factor = match self.prefixes.get("kilo") {
-            Some(p) => p.factor,
-            None => return,
+        let Some(kilo) = self.prefixes.get("kilo") else {
+            return;
         };
         if !self.units.contains_key("gram") {
             return;
         }
 
-        let gram_key = "gram";
-        let kg_key = "kilogram";
-
-        let names: Vec<String> = self.units.keys().cloned().collect();
-        for name in names {
-            let entry = self.units.get(&name).unwrap().clone();
-            let gram_exp = entry.root_units.get(gram_key);
-            if gram_exp == 0.0 {
-                continue;
-            }
-            let mut map = indexmap::IndexMap::new();
-            let mut extra_factor = 1.0_f64;
-            for (unit, &exp) in entry.root_units.iter() {
-                if unit == gram_key {
-                    map.insert(kg_key.to_string(), exp);
-                    extra_factor /= kilo_factor.powf(exp);
-                } else {
-                    map.insert(unit.clone(), exp);
-                }
-            }
-            let mut updated = entry;
-            updated.root_units = UnitsContainer::from_map(map);
-            updated.factor *= extra_factor;
-            self.units.insert(name, updated);
+        for entry in self.units.values_mut() {
+            entry.promote_gram(kilo.factor);
         }
 
+        let kg_key = "kilogram";
         if !self.name_map.contains_key(kg_key) {
             self.name_map.insert(kg_key.to_string(), kg_key.to_string());
             self.name_map
@@ -343,36 +367,36 @@ impl UnitRegistry {
         self.unit_expr_cache.clear();
     }
 
+    fn register_name(&mut self, name: &str, canonical: &str) {
+        self.name_map
+            .insert(name.to_string(), canonical.to_string());
+        // A prefix followed by 's' already names a time unit, e.g. μs.
+        // Generated plurals must also respect earlier explicit definitions.
+        if !self.prefix_map.contains_key(name) {
+            let plural = format!("{}s", name);
+            self.name_map
+                .entry(plural)
+                .or_insert_with(|| canonical.to_string());
+        }
+    }
+
     fn register_unit(&mut self, entry: UnitEntry) {
         let canonical = entry.name.clone();
-
-        // Register all name variants -> canonical name
-        self.name_map.insert(canonical.clone(), canonical.clone());
-        // Plural
-        self.name_map
-            .insert(format!("{}s", canonical), canonical.clone());
-
+        self.register_name(&canonical, &canonical);
         if let Some(ref sym) = entry.symbol {
             self.name_map.insert(sym.clone(), canonical.clone());
         }
         for alias in &entry.aliases {
-            self.name_map.insert(alias.clone(), canonical.clone());
-            // Plural of aliases
-            self.name_map
-                .insert(format!("{}s", alias), canonical.clone());
+            self.register_name(alias, &canonical);
         }
-
         self.units.insert(canonical, entry);
     }
 
     /// Resolve a relation string like "1e-10 * meter", "60 * second",
     /// "kilogram * meter / second ** 2", "[mass] * [length] / [time] ** 2",
     /// or just "micrometer" into (factor, root_units, dimensionality).
-    fn resolve_relation(
-        &self,
-        relation: &str,
-    ) -> PintResult<(f64, UnitsContainer, UnitsContainer)> {
-        let relation = relation.trim();
+    fn resolve_relation(&self, raw: &str) -> PintResult<(f64, UnitsContainer, UnitsContainer)> {
+        let relation = raw.trim();
 
         // Special case: empty relation = dimensionless
         if relation.is_empty() || relation == "[]" {
@@ -380,7 +404,8 @@ impl UnitRegistry {
         }
 
         // Tokenize the relation into numbers, unit references, and operators
-        let tokens = tokenize_relation(relation);
+        let chars = checked_characters(relation)?;
+        let tokens = checked_tokens(&chars)?;
         self.eval_relation_tokens(&tokens)
     }
 
@@ -397,33 +422,13 @@ impl UnitRegistry {
         while i < tokens.len() {
             match &tokens[i] {
                 RelToken::Number(n) => {
-                    let mut val = *n;
-                    // Check for ** (power) right after number
-                    if i + 2 < tokens.len() {
-                        if let RelToken::Op(RelOp::Pow) = &tokens[i + 1] {
-                            if let RelToken::Number(exp) = &tokens[i + 2] {
-                                val = val.powf(*exp);
-                                i += 2;
-                            }
-                        }
-                    }
-                    match pending_op {
-                        RelOp::Mul => factor *= val,
-                        RelOp::Div => factor /= val,
-                        RelOp::Pow => factor = factor.powf(val),
-                    }
+                    let (next, end) = number_step(tokens, i, *n, pending_op, factor);
+                    factor = next;
+                    i = end;
                 }
                 RelToken::UnitRef(name) => {
-                    // Check for ** (power) right after unit
-                    let mut power = 1.0;
-                    if i + 2 < tokens.len() {
-                        if let RelToken::Op(RelOp::Pow) = &tokens[i + 1] {
-                            if let RelToken::Number(exp) = &tokens[i + 2] {
-                                power = *exp;
-                                i += 2;
-                            }
-                        }
-                    }
+                    let (power, end) = power_after(tokens, i);
+                    i = end;
 
                     // Check if name is a dimension reference like [length]
                     if name.starts_with('[') && name.ends_with(']') {
@@ -462,33 +467,12 @@ impl UnitRegistry {
                     pending_op = *op;
                 }
                 RelToken::LParen => {
-                    // Find matching RParen and recurse
-                    let mut depth = 1;
                     let start = i + 1;
-                    let mut j = start;
-                    while j < tokens.len() && depth > 0 {
-                        match &tokens[j] {
-                            RelToken::LParen => depth += 1,
-                            RelToken::RParen => depth -= 1,
-                            _ => {}
-                        }
-                        if depth > 0 {
-                            j += 1;
-                        }
-                    }
+                    let j = closing_position(tokens, start);
                     let sub_tokens = &tokens[start..j];
                     let (sf, sru, sdim) = self.eval_relation_tokens(sub_tokens)?;
 
-                    // Check for ** after parens
-                    let mut power = 1.0;
-                    if j + 2 < tokens.len() {
-                        if let RelToken::Op(RelOp::Pow) = &tokens[j + 1] {
-                            if let RelToken::Number(exp) = &tokens[j + 2] {
-                                power = *exp;
-                                j += 2;
-                            }
-                        }
-                    }
+                    let (power, end) = power_after(tokens, j);
 
                     match pending_op {
                         RelOp::Mul => {
@@ -503,7 +487,7 @@ impl UnitRegistry {
                         }
                         _ => {}
                     }
-                    i = j;
+                    i = end;
                 }
                 RelToken::RParen => {
                     // Should not happen at top level
@@ -569,15 +553,20 @@ impl UnitRegistry {
     /// Returns (prefix_factor, canonical_base_unit_name) or None.
     #[inline]
     fn try_strip_prefix(&self, name: &str) -> Option<(f64, String)> {
-        for (prefix_str, factor) in &self.sorted_prefixes {
-            if name.len() > prefix_str.len() && name.starts_with(prefix_str.as_str()) {
-                let remainder = &name[prefix_str.len()..];
-                if let Some(canonical) = self.name_map.get(remainder) {
-                    if self.units.contains_key(canonical) {
-                        return Some((*factor, canonical.clone()));
-                    }
-                }
-            }
+        self.sorted_prefixes
+            .iter()
+            .find_map(|(prefix, factor)| self.prefix_candidate(name, prefix, *factor))
+    }
+
+    #[inline]
+    fn prefix_candidate(&self, name: &str, prefix: &str, factor: f64) -> Option<(f64, String)> {
+        let remainder = name.strip_prefix(prefix)?;
+        if remainder.is_empty() {
+            return None;
+        }
+        let canonical = self.name_map.get(remainder)?;
+        if self.units.contains_key(canonical) {
+            return Some((factor, canonical.clone()));
         }
         None
     }
@@ -607,8 +596,8 @@ impl UnitRegistry {
     }
 
     /// Parse a unit expression string like "kg*m/s^2" into a UnitsContainer (canonical names).
-    pub fn parse_unit_expr(&mut self, expr: &str) -> PintResult<UnitsContainer> {
-        let expr = expr.trim();
+    pub fn parse_unit_expr(&mut self, raw: &str) -> PintResult<UnitsContainer> {
+        let expr = raw.trim();
         if expr.is_empty() || expr == "dimensionless" {
             return Ok(UnitsContainer::new());
         }
@@ -617,7 +606,8 @@ impl UnitRegistry {
             return Ok(cached.clone());
         }
 
-        let tokens = tokenize_relation(expr);
+        let chars = checked_characters(expr)?;
+        let tokens = checked_tokens(&chars)?;
         let result = self.eval_unit_expr_tokens(&tokens)?;
 
         if self.unit_expr_cache.len() < UNIT_CACHE_MAX {
@@ -628,31 +618,35 @@ impl UnitRegistry {
         Ok(result)
     }
 
-    /// Evaluate unit expression tokens into a UnitsContainer
     fn eval_unit_expr_tokens(&self, tokens: &[RelToken]) -> PintResult<UnitsContainer> {
+        let (factor, units) = self.eval_unit_product(tokens)?;
+        if factor != 1.0 {
+            return Err(Box::new(PintError::DefinitionSyntaxError {
+                message: "Unit expression cannot have a scaling factor".to_string(),
+            }));
+        }
+        Ok(units)
+    }
+
+    // Only the outermost product must have coefficient one. A group's
+    // coefficient can cancel against another factor outside the group.
+    fn eval_unit_product(&self, tokens: &[RelToken]) -> PintResult<(f64, UnitsContainer)> {
+        let mut factor = 1.0_f64;
         let mut result = UnitsContainer::new();
         let mut pending_op = RelOp::Mul;
-        let mut pending_factor = 1.0_f64;
 
         let mut i = 0;
         while i < tokens.len() {
             match &tokens[i] {
                 RelToken::Number(n) => {
-                    // Numbers in unit expressions are usually exponents or scale factors
-                    // Check if next token is a power op
-                    pending_factor *= n;
+                    let (next, end) = number_step(tokens, i, *n, pending_op, factor);
+                    factor = next;
+                    i = end;
                 }
                 RelToken::UnitRef(name) => {
                     let canonical = self.resolve_to_canonical(name)?;
-                    let mut power = 1.0;
-                    if i + 2 < tokens.len() {
-                        if let RelToken::Op(RelOp::Pow) = &tokens[i + 1] {
-                            if let RelToken::Number(exp) = &tokens[i + 2] {
-                                power = *exp;
-                                i += 2;
-                            }
-                        }
-                    }
+                    let (power, end) = power_after(tokens, i);
+                    i = end;
                     match pending_op {
                         RelOp::Mul => {
                             result = result.add(&canonical, power);
@@ -667,44 +661,34 @@ impl UnitRegistry {
                     pending_op = *op;
                 }
                 RelToken::LParen => {
-                    let mut depth = 1;
                     let start = i + 1;
-                    let mut j = start;
-                    while j < tokens.len() && depth > 0 {
-                        match &tokens[j] {
-                            RelToken::LParen => depth += 1,
-                            RelToken::RParen => depth -= 1,
-                            _ => {}
-                        }
-                        if depth > 0 {
-                            j += 1;
-                        }
-                    }
-                    let sub = self.eval_unit_expr_tokens(&tokens[start..j])?;
-                    let mut power = 1.0;
-                    if j + 2 < tokens.len() {
-                        if let RelToken::Op(RelOp::Pow) = &tokens[j + 1] {
-                            if let RelToken::Number(exp) = &tokens[j + 2] {
-                                power = *exp;
-                                j += 2;
-                            }
-                        }
-                    }
-                    let sub = sub.pow(power);
+                    let j = closing_position(tokens, start);
+                    let (coefficient, group) = self.eval_unit_product(&tokens[start..j])?;
+                    let (power, end) = power_after(tokens, j);
+                    let sub = group.pow(power);
                     match pending_op {
-                        RelOp::Mul => result = &result * &sub,
-                        RelOp::Div => result = &result / &sub,
+                        RelOp::Mul => {
+                            if coefficient != 1.0 {
+                                factor *= coefficient.powf(power);
+                            }
+                            result = &result * &sub;
+                        }
+                        RelOp::Div => {
+                            if coefficient != 1.0 {
+                                factor /= coefficient.powf(power);
+                            }
+                            result = &result / &sub;
+                        }
                         _ => {}
                     }
-                    i = j;
+                    i = end;
                 }
                 RelToken::RParen => {}
             }
             i += 1;
         }
 
-        let _ = pending_factor; // Scale factors in unit expressions are handled during conversion
-        Ok(result)
+        Ok((factor, result))
     }
 
     /// Resolve a unit name (possibly prefixed) to its canonical name
@@ -726,6 +710,9 @@ impl UnitRegistry {
 
     /// Get the dimensionality of a units container
     pub fn get_dimensionality(&mut self, units: &UnitsContainer) -> PintResult<UnitsContainer> {
+        if let Some(name) = units.single_name() {
+            return self.get_unit_dimensionality(name);
+        }
         let mut result = UnitsContainer::new();
         for (unit_name, &exp) in units.iter() {
             let dim = self.get_unit_dimensionality(unit_name)?;
@@ -815,6 +802,9 @@ impl UnitRegistry {
 
     /// Get the root units (base units) for a UnitsContainer
     pub fn get_root_units(&mut self, units: &UnitsContainer) -> PintResult<(f64, UnitsContainer)> {
+        if let Some(name) = units.single_name() {
+            return self.get_unit_root_units(name);
+        }
         let mut factor = 1.0_f64;
         let mut result = UnitsContainer::new();
         for (unit_name, &exp) in units.iter() {
@@ -887,13 +877,14 @@ impl UnitRegistry {
         if units.len() != 1 {
             return false;
         }
-        match units.iter().next() {
-            Some((name, &exp)) if (exp - 1.0).abs() <= f64::EPSILON => self
+        let Some((name, &exp)) = units.iter().next() else {
+            return false;
+        };
+        exp == 1.0
+            && self
                 .name_map
                 .get(name)
-                .is_some_and(|c| c.starts_with("delta_")),
-            _ => false,
-        }
+                .is_some_and(|c| c.starts_with("delta_"))
     }
 
     /// The `delta_<name>` unit container for a single offset/log unit, if such a
@@ -903,11 +894,11 @@ impl UnitRegistry {
             return None;
         }
         let (name, &exp) = units.iter().next()?;
-        if (exp - 1.0).abs() > f64::EPSILON {
+        if exp != 1.0 {
             return None;
         }
         let canonical = self.name_map.get(name)?;
-        let delta_name = format!("delta_{canonical}");
+        let delta_name = format!("delta_{}", canonical);
         if self.name_map.contains_key(&delta_name) {
             Some(UnitsContainer::from_single(delta_name, 1.0))
         } else {
@@ -996,68 +987,32 @@ impl UnitRegistry {
         Ok((diff, units))
     }
 
-    /// Log (base, factor) for a single-unit (exponent 1) container, else None.
-    fn single_log_params(&self, units: &UnitsContainer) -> Option<(f64, f64)> {
-        if units.len() != 1 {
-            return None;
-        }
-        let (name, &exp) = units.iter().next()?;
-        if (exp - 1.0).abs() > f64::EPSILON {
-            return None;
-        }
-        self.get_unit_log(name)
-    }
-
-    /// Convert a value from src units to dst units
+    /// Convert a value from src units to dst units.
+    #[inline]
     pub fn convert(
         &mut self,
         value: f64,
         src: &UnitsContainer,
         dst: &UnitsContainer,
     ) -> PintResult<f64> {
-        // Logarithmic units (dB, Np, ...) convert via their log/exp transform.
-        if self.has_log_units(src) || self.has_log_units(dst) {
-            return Ok(self.prepare_log_conversion(src, dst)?.apply(value));
-        }
-
-        // Handle offset units
-        let src_has_offset = self.has_offset_units(src);
-        let dst_has_offset = self.has_offset_units(dst);
-
-        if src_has_offset || dst_has_offset {
-            return Ok(self.prepare_offset_conversion(src, dst)?.apply(value));
-        }
-
-        let factor = self.get_conversion_factor(src, dst)?;
-        Ok(value * factor)
+        let conversion = self.prepare_conversion(src, dst)?;
+        Ok(conversion.apply(value))
     }
 
-    /// Resolve units once for a batch of magnitudes. No plan is cached across
-    /// calls, so runtime definition changes are visible on the next conversion.
+    /// Resolve units once per batch. Definition changes take effect on the next call.
+    #[inline]
     pub(crate) fn prepare_conversion(
         &mut self,
         src: &UnitsContainer,
         dst: &UnitsContainer,
     ) -> PintResult<Conversion> {
-        if self.has_log_units(src) || self.has_log_units(dst) {
-            self.prepare_log_conversion(src, dst)
-        } else if self.has_offset_units(src) || self.has_offset_units(dst) {
-            self.prepare_offset_conversion(src, dst)
-        } else {
-            Ok(Conversion::Multiplicative(
-                self.get_conversion_factor(src, dst)?,
-            ))
+        let src_special = self.is_non_multiplicative(src);
+        let dst_special = self.is_non_multiplicative(dst);
+        if !src_special && !dst_special {
+            let factor = self.get_conversion_factor(src, dst)?;
+            return Ok(Conversion::Multiplicative(factor));
         }
-    }
 
-    /// Convert involving logarithmic units, e.g. `dB <-> dimensionless`,
-    /// `dBm <-> watt`. A log unit maps to/from its linear reference value via
-    /// `x_lin = scale * logbase^(x_log / logfactor)` (and the inverse).
-    fn prepare_log_conversion(
-        &mut self,
-        src: &UnitsContainer,
-        dst: &UnitsContainer,
-    ) -> PintResult<Conversion> {
         let src_dim = self.get_dimensionality(src)?;
         let dst_dim = self.get_dimensionality(dst)?;
         if src_dim != dst_dim {
@@ -1068,70 +1023,54 @@ impl UnitRegistry {
                 dst_dim: Some(dst_dim),
             }));
         }
-        let src_log = self.single_log_params(src);
-        let dst_log = self.single_log_params(dst);
-        let (src_factor, _) = self.get_root_units(src)?;
-        let (dst_factor, _) = self.get_root_units(dst)?;
-        Ok(Conversion::Logarithmic {
-            src_factor,
-            dst_factor,
-            src_log,
-            dst_log,
+        let src_scale = self.conversion_scale(src, src_special)?;
+        let dst_scale = self.conversion_scale(dst, dst_special)?;
+        Ok(Conversion::ViaRoot {
+            src: src_scale,
+            dst: dst_scale,
         })
+    }
+
+    /// Evaluate the reference magnitude without allocating a root-unit map.
+    pub(crate) fn reference_value(
+        &mut self,
+        value: f64,
+        units: &UnitsContainer,
+    ) -> PintResult<f64> {
+        let special = self.is_non_multiplicative(units);
+        let src = self.conversion_scale(units, special)?;
+        let conversion = Conversion::ViaRoot {
+            src,
+            dst: Scale::Linear(1.0),
+        };
+        Ok(conversion.apply(value))
+    }
+
+    fn conversion_scale(&mut self, units: &UnitsContainer, special: bool) -> PintResult<Scale> {
+        if !special {
+            let factor = self.get_root_factor(units)?;
+            return Ok(Scale::Linear(factor));
+        }
+        // An offset or logarithm applies to the whole quantity. It has no
+        // unambiguous meaning inside a product or raised to another power.
+        match units.iter().next() {
+            Some((name, exp)) if units.len() == 1 && *exp == 1.0 => {
+                let factor = self.get_unit_factor(name)?;
+                match self.get_unit_log(name) {
+                    Some((base, multiplier)) => Ok(Scale::Logarithmic(factor, base, multiplier)),
+                    None => Ok(Scale::Affine(factor, self.get_unit_offset(name))),
+                }
+            }
+            _ => Err(Box::new(PintError::OffsetUnitCalculusError {
+                src_units: units.to_string(),
+                dst_units: "root units".to_string(),
+            })),
+        }
     }
 
     #[inline]
     pub fn has_offset_units(&self, units: &UnitsContainer) -> bool {
-        for (name, _) in units.iter() {
-            if self.is_offset_unit(name) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn prepare_offset_conversion(
-        &mut self,
-        src: &UnitsContainer,
-        dst: &UnitsContainer,
-    ) -> PintResult<Conversion> {
-        let src_dim = self.get_dimensionality(src)?;
-        let dst_dim = self.get_dimensionality(dst)?;
-        if src_dim != dst_dim {
-            return Err(Box::new(PintError::DimensionalityError {
-                src_units: src.to_string(),
-                dst_units: dst.to_string(),
-                src_dim: Some(src_dim),
-                dst_dim: Some(dst_dim),
-            }));
-        }
-
-        // Simple case: single unit on each side
-        // Pint's OffsetConverter uses:
-        //   to_reference(value)   = value * scale + offset
-        //   from_reference(value) = (value - offset) / scale
-        if src.len() == 1 && dst.len() == 1 {
-            let (src_name, &src_exp) = src.iter().next().unwrap();
-            let (dst_name, &dst_exp) = dst.iter().next().unwrap();
-
-            if (src_exp - 1.0).abs() < f64::EPSILON && (dst_exp - 1.0).abs() < f64::EPSILON {
-                let src_factor = self.get_unit_factor(src_name)?;
-                let dst_factor = self.get_unit_factor(dst_name)?;
-                let src_offset = self.get_unit_offset(src_name);
-                let dst_offset = self.get_unit_offset(dst_name);
-
-                return Ok(Conversion::Offset {
-                    src_factor,
-                    src_offset,
-                    dst_factor,
-                    dst_offset,
-                });
-            }
-        }
-
-        // Fallback: multiplicative only
-        let factor = self.get_conversion_factor(src, dst)?;
-        Ok(Conversion::Multiplicative(factor))
+        units.iter().any(|(name, _)| self.is_offset_unit(name))
     }
 
     /// Check if a unit name is known to the registry
@@ -1192,18 +1131,39 @@ impl UnitRegistry {
                 return vec![("".to_string(), canonical.clone(), "".to_string())];
             }
         }
-        // Try prefix stripping
-        for (prefix, _) in &self.sorted_prefixes {
-            if let Some(remainder) = name.strip_prefix(prefix.as_str()) {
-                if let Some(canonical) = self.name_map.get(remainder) {
-                    if self.units.contains_key(canonical) {
-                        let prefix_name = self.prefix_map.get(prefix).unwrap_or(prefix);
-                        return vec![(prefix_name.clone(), canonical.clone(), "".to_string())];
-                    }
-                }
-            }
+        let matched = self.sorted_prefixes.iter().find_map(|(prefix, factor)| {
+            self.prefix_candidate(name, prefix, *factor)
+                .map(|(_, base)| (prefix, base))
+        });
+        if let Some((prefix, base)) = matched {
+            let prefix_name = self.prefix_map.get(prefix).unwrap_or(prefix);
+            return vec![(prefix_name.clone(), base, "".to_string())];
         }
         vec![]
+    }
+
+    /// Suggest a spelling only. A direct definition can override an SI prefix.
+    pub(crate) fn compact_candidate(&self, value: f64, units: &UnitsContainer) -> Option<String> {
+        let scales = si_scales();
+        let name = units.single_name()?;
+        let magnitude = value.abs();
+        if magnitude == 0.0 || (1.0..1000.0).contains(&magnitude) {
+            return None;
+        }
+        // Kilogram is promoted to a root unit, but its SI prefixes apply to gram.
+        let (scaled, base) = if name == "kilogram" {
+            (magnitude * 1000.0, "gram".to_string())
+        } else if self.units.contains_key(name) {
+            (magnitude, name.to_string())
+        } else {
+            let (factor, base) = self.try_strip_prefix(name)?;
+            (magnitude * factor, base)
+        };
+        let (prefix, _) = scales
+            .iter()
+            .rev()
+            .find(|(_, scale)| (1.0..1000.0).contains(&(scaled / scale)))?;
+        Some(format!("{}{}", prefix, base))
     }
 
     /// Get the display name for a unit in a UnitsContainer.
@@ -1231,41 +1191,42 @@ impl UnitRegistry {
     }
 
     fn format_units_with(&self, units: &UnitsContainer, compact: bool) -> String {
-        if units.is_empty() {
-            return "dimensionless".to_string();
-        }
-
-        let mut pos: Vec<_> = units.iter().filter(|(_, &v)| v > 0.0).collect();
-        let mut neg: Vec<_> = units.iter().filter(|(_, &v)| v < 0.0).collect();
-        pos.sort_by(|a, b| a.0.cmp(b.0));
-        neg.sort_by(|a, b| a.0.cmp(b.0));
-
-        let fmt_unit = |name: &str, exp: f64| -> String {
-            let display = self.get_display_name(name, compact);
-            let abs_exp = exp.abs();
-            if (abs_exp - 1.0).abs() < f64::EPSILON {
-                display
-            } else if abs_exp == abs_exp.floor() {
-                format!("{} ** {}", display, abs_exp as i64)
-            } else {
-                format!("{} ** {}", display, abs_exp)
-            }
-        };
-
-        let pos_str: Vec<String> = pos.iter().map(|(k, &v)| fmt_unit(k, v)).collect();
-        let neg_str: Vec<String> = neg.iter().map(|(k, &v)| fmt_unit(k, v)).collect();
-
-        if neg_str.is_empty() {
-            pos_str.join(" * ")
-        } else if pos_str.is_empty() {
-            format!("1 / {}", neg_str.join(" / "))
-        } else {
-            format!("{} / {}", pos_str.join(" * "), neg_str.join(" / "))
-        }
+        units.format_with(|name| self.get_display_name(name, compact))
     }
 }
 
 // --- Relation tokenizer ---
+
+#[inline]
+fn si_scales() -> &'static [(&'static str, f64)] {
+    &[
+        ("quecto", 1e-30),
+        ("ronto", 1e-27),
+        ("yocto", 1e-24),
+        ("zepto", 1e-21),
+        ("atto", 1e-18),
+        ("femto", 1e-15),
+        ("pico", 1e-12),
+        ("nano", 1e-9),
+        ("micro", 1e-6),
+        ("milli", 1e-3),
+        ("centi", 1e-2),
+        ("deci", 1e-1),
+        ("", 1.0),
+        ("deca", 1e1),
+        ("hecto", 1e2),
+        ("kilo", 1e3),
+        ("mega", 1e6),
+        ("giga", 1e9),
+        ("tera", 1e12),
+        ("peta", 1e15),
+        ("exa", 1e18),
+        ("zetta", 1e21),
+        ("yotta", 1e24),
+        ("ronna", 1e27),
+        ("quetta", 1e30),
+    ]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum RelOp {
@@ -1283,9 +1244,60 @@ enum RelToken {
     RParen,
 }
 
-fn tokenize_relation(s: &str) -> Vec<RelToken> {
+// Both evaluators assume every opening delimiter has a matching close.
+// Check this while materializing the character buffer the scanner already needs.
+fn checked_characters(s: &str) -> PintResult<Vec<char>> {
+    let mut chars = Vec::with_capacity(s.len());
+    let mut depth = 0usize;
+    for c in s.chars() {
+        if c == '(' {
+            depth += 1;
+        }
+        if c == ')' {
+            if depth == 0 {
+                return Err(Box::new(PintError::DefinitionSyntaxError {
+                    message: "Unexpected ')' in unit expression".to_string(),
+                }));
+            }
+            depth -= 1;
+        }
+        chars.push(c);
+    }
+    if depth != 0 {
+        return Err(Box::new(PintError::DefinitionSyntaxError {
+            message: "Missing ')' in unit expression".to_string(),
+        }));
+    }
+    Ok(chars)
+}
+
+fn checked_tokens(chars: &[char]) -> PintResult<Vec<RelToken>> {
+    tokenize_relation(chars).ok_or_else(|| {
+        Box::new(PintError::DefinitionSyntaxError {
+            message: "Invalid numeric factor or exponent in unit expression".to_string(),
+        })
+    })
+}
+
+#[inline]
+fn read_coefficient(chars: &[char], start: usize) -> Option<(f64, usize)> {
+    let mut i = start;
+    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1;
+    }
+    if i == chars.len() {
+        return None;
+    }
+    let negative = chars[i] == '-';
+    if negative || chars[i] == '+' {
+        i += 1;
+    }
+    let (value, end) = parser::read_number(chars, i)?;
+    Some((if negative { -value } else { value }, end))
+}
+
+fn tokenize_relation(chars: &[char]) -> Option<Vec<RelToken>> {
     let mut tokens = Vec::new();
-    let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
 
     while i < chars.len() {
@@ -1299,64 +1311,49 @@ fn tokenize_relation(s: &str) -> Vec<RelToken> {
                 tokens.push(RelToken::RParen);
                 i += 1;
             }
-            '*' => {
-                if i + 1 < chars.len() && chars[i + 1] == '*' {
-                    tokens.push(RelToken::Op(RelOp::Pow));
-                    i += 2;
-                } else {
-                    tokens.push(RelToken::Op(RelOp::Mul));
-                    i += 1;
+            '*' | '^' => {
+                let mut start = i + 1;
+                if chars[i] == '*' {
+                    if start == chars.len() || chars[start] != '*' {
+                        tokens.push(RelToken::Op(RelOp::Mul));
+                        i += 1;
+                        continue;
+                    }
+                    start += 1;
                 }
+                // A power operator and its operand are consumed together by both evaluators.
+                let (power, end) = read_coefficient(chars, start)?;
+                tokens.push(RelToken::Op(RelOp::Pow));
+                tokens.push(RelToken::Number(power));
+                i = end;
             }
             '/' => {
                 tokens.push(RelToken::Op(RelOp::Div));
                 i += 1;
             }
-            '^' => {
-                tokens.push(RelToken::Op(RelOp::Pow));
-                i += 1;
-            }
             c if c.is_ascii_digit() || c == '.' || c == '-' => {
-                // Check if this could be a negative sign vs minus operator
-                let is_unary_minus = c == '-'
-                    && (tokens.is_empty()
-                        || matches!(tokens.last(), Some(RelToken::Op(_) | RelToken::LParen)));
-
-                if c == '-' && !is_unary_minus {
-                    // It's a subtraction operator, treat as a separator
+                if c == '-'
+                    && !tokens.is_empty()
+                    && !matches!(
+                        tokens.last(),
+                        Some(RelToken::Op(_)) | Some(RelToken::LParen)
+                    )
+                {
                     tokens.push(RelToken::Op(RelOp::Mul));
                     i += 1;
                     continue;
                 }
-
-                let start = i;
-                if c == '-' {
-                    i += 1;
-                }
-                while i < chars.len()
-                    && (chars[i].is_ascii_digit()
-                        || chars[i] == '.'
-                        || chars[i] == 'e'
-                        || chars[i] == 'E'
-                        || ((chars[i] == '+' || chars[i] == '-')
-                            && i > start
-                            && (chars[i - 1] == 'e' || chars[i - 1] == 'E')))
-                {
-                    i += 1;
-                }
-                let num_str: String = chars[start..i].iter().collect();
-                if let Ok(v) = num_str.parse::<f64>() {
-                    tokens.push(RelToken::Number(v));
-                }
+                let (value, end) = read_coefficient(chars, i)?;
+                tokens.push(RelToken::Number(value));
+                i = end;
             }
             _ => {
-                // Unit name or dimension reference
                 let start = i;
                 while i < chars.len() && !is_rel_separator(chars[i]) {
                     i += 1;
                 }
-                let name: String = chars[start..i].iter().collect();
-                let name = name.trim().to_string();
+                let raw: String = chars[start..i].iter().collect();
+                let name = raw.trim().to_string();
                 if !name.is_empty() {
                     tokens.push(RelToken::UnitRef(name));
                 }
@@ -1364,7 +1361,50 @@ fn tokenize_relation(s: &str) -> Vec<RelToken> {
         }
     }
 
-    tokens
+    Some(tokens)
+}
+
+#[inline]
+fn power_after(tokens: &[RelToken], pos: usize) -> (f64, usize) {
+    if pos + 2 < tokens.len() {
+        if let RelToken::Op(RelOp::Pow) = &tokens[pos + 1] {
+            if let RelToken::Number(exp) = &tokens[pos + 2] {
+                return (*exp, pos + 2);
+            }
+        }
+    }
+    (1.0, pos)
+}
+
+#[inline]
+fn number_step(tokens: &[RelToken], pos: usize, n: f64, op: RelOp, factor: f64) -> (f64, usize) {
+    let (power, end) = power_after(tokens, pos);
+    let value = if pos == end { n } else { n.powf(power) };
+    let next = match op {
+        RelOp::Mul => factor * value,
+        RelOp::Div => factor / value,
+        RelOp::Pow => factor.powf(value),
+    };
+    (next, end)
+}
+
+// The delimiter check guarantees that this suffix contains the matching close.
+#[inline]
+fn closing_position(tokens: &[RelToken], start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut pos = start;
+    for token in &tokens[start..] {
+        match token {
+            RelToken::LParen => depth += 1,
+            RelToken::RParen => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        pos += 1;
+    }
+    pos
 }
 
 fn is_rel_separator(c: char) -> bool {
@@ -1424,3 +1464,7 @@ mod tests {
         assert_eq!(dim.get("[length]"), 1.0);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/native/registry.rs"]
+mod registry_tests;

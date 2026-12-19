@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use numpy::{PyArray1, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{IntoPyArray, PyArray1, PyArrayMethods, PyUntypedArrayMethods};
 use once_cell::sync::OnceCell;
 use pyo3::prelude::*;
 
@@ -82,11 +82,8 @@ impl PyArrayQuantity {
         magnitude: Bound<'_, PyArray1<f64>>,
         units: UnitsContainer,
     ) -> PyResult<PyObject> {
-        Ok(self
-            .rebuild(magnitude, units)
-            .into_pyobject(py)?
-            .into_any()
-            .unbind())
+        let wrapped = self.rebuild(magnitude, units).into_pyobject(py)?;
+        Ok(wrapped.into_any().unbind())
     }
 
     /// Multiplicative factor that brings a value in `units` into `self.units`.
@@ -413,15 +410,14 @@ impl PyArrayQuantity {
         if let Ok(u) = other.extract::<PyUnit>() {
             self.ensure_multiplicative(&u.units)?;
             // array / Unit -> divide magnitudes by 1 (unit only), adjust units
-            return Ok(Self {
+            let result = Self {
                 magnitude: self.magnitude.clone_ref(py),
                 units: &self.units / &u.units,
                 registry: Arc::clone(&self.registry),
                 cached_registry_obj: OnceCell::new(),
             }
-            .into_pyobject(py)?
-            .into_any()
-            .unbind());
+            .into_pyobject(py)?;
+            return Ok(result.into_any().unbind());
         }
         Ok(py.NotImplemented())
     }
@@ -459,17 +455,15 @@ impl PyArrayQuantity {
         let arr = self.magnitude.bind(py);
         let result = arr.call_method1("__getitem__", (key,))?;
         // If result is an ndarray, wrap as RustArrayQuantity; otherwise scalar Quantity
-        if result.downcast::<PyArray1<f64>>().is_ok() {
+        let vector: Result<&Bound<'_, PyArray1<f64>>, _> = result.downcast();
+        if vector.is_ok() {
             let new_arr: Bound<'_, PyArray1<f64>> = result.downcast_into()?;
             return self.wrap(py, new_arr, self.units.clone());
         }
         let val: f64 = result.extract()?;
-        Ok(
-            PyQuantity::from_parts(val, self.units.clone(), Arc::clone(&self.registry))
-                .into_pyobject(py)?
-                .into_any()
-                .unbind(),
-        )
+        let q = PyQuantity::from_parts(val, self.units.clone(), Arc::clone(&self.registry));
+        let boxed = q.into_pyobject(py)?;
+        Ok(boxed.into_any().unbind())
     }
 
     fn __setitem__(
@@ -478,51 +472,50 @@ impl PyArrayQuantity {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let arr = self.magnitude.bind(py);
+        let arr = self.magnitude.bind(py).as_any();
         if let Ok(q) = value.extract::<PyQuantity>() {
-            // Convert units, then assign scalar magnitude
             let mut reg = self.registry.lock().unwrap();
-            let factor = reg.get_conversion_factor(&q.units, &self.units).to_py()?;
+            let converted = reg.convert(q.magnitude, &q.units, &self.units).to_py()?;
             drop(reg);
-            let converted = q.magnitude * factor;
-            arr.as_any().call_method1("__setitem__", (key, converted))?;
-        } else if let Ok(aq) = value.extract::<PyRef<'_, Self>>() {
-            // Convert units, then assign array magnitude
-            let mag = if aq.units == self.units {
-                aq.magnitude.bind(py).as_any().clone().unbind()
-            } else {
-                let mut reg = self.registry.lock().unwrap();
-                let factor = reg.get_conversion_factor(&aq.units, &self.units).to_py()?;
-                drop(reg);
-                np_mul_scalar(aq.magnitude.bind(py), factor)?
-                    .into_any()
-                    .unbind()
-            };
-            arr.as_any().call_method1("__setitem__", (key, mag))?;
-        } else {
-            // Raw numeric value. If the quantity is dimensionless but stored in
-            // scaled units (e.g. `ms/s`), interpret the bare value as a
-            // dimensionless value and convert it into the stored unit before
-            // assigning (issue #5); otherwise assign directly.
+            return arr.set_item(key, converted);
+        }
+        if let Ok(aq) = value.extract::<PyRef<'_, Self>>() {
+            if aq.units == self.units {
+                return arr.set_item(key, aq.magnitude.bind(py));
+            }
             let mut reg = self.registry.lock().unwrap();
-            let dim = reg.get_dimensionality(&self.units).to_py()?;
-            let factor = if dim.is_empty() {
-                reg.get_conversion_factor(&UnitsContainer::new(), &self.units)
-                    .to_py()?
-            } else {
-                1.0
-            };
+            let plan = reg.prepare_conversion(&aq.units, &self.units).to_py()?;
             drop(reg);
-            if factor != 1.0 {
-                let np = py.import("numpy")?;
-                let value_arr = np.call_method1("asarray", (value,))?;
-                let converted = value_arr.call_method1("__mul__", (factor,))?;
-                arr.as_any().call_method1("__setitem__", (key, converted))?;
-            } else {
-                arr.as_any().call_method1("__setitem__", (key, value))?;
+            let converted = convert_array_magnitude(aq.magnitude.bind(py), &plan)?;
+            return arr.set_item(key, converted);
+        }
+        // Python-backed quantities can carry non-f64 dtypes or multiple axes.
+        let labeled = value.hasattr("_units_str")?;
+        if labeled {
+            let converted = value.call_method1("m_as", (self.units_str(),))?;
+            return arr.set_item(key, converted);
+        }
+        // Bare numbers are base ratios for dimensionless arrays (issue #5).
+        let mut reg = self.registry.lock().unwrap();
+        let dim = reg.get_dimensionality(&self.units).to_py()?;
+        if !dim.is_empty() {
+            drop(reg);
+            return arr.set_item(key, value);
+        }
+        let plan = reg
+            .prepare_conversion(&UnitsContainer::new(), &self.units)
+            .to_py()?;
+        drop(reg);
+        if let Conversion::Multiplicative(factor) = plan {
+            if factor == 1.0 {
+                return arr.set_item(key, value);
             }
         }
-        Ok(())
+        let np = py.import("numpy")?;
+        let input = np.call_method1("asarray", (value, "float64"))?;
+        let data: numpy::PyReadonlyArrayDyn<'_, f64> = input.extract()?;
+        let converted = data.as_array().mapv(|x| plan.apply(x)).into_pyarray(py);
+        arr.set_item(key, converted)
     }
 
     fn __neg__(&self, py: Python<'_>) -> PyResult<Self> {
@@ -537,23 +530,18 @@ impl PyArrayQuantity {
         let arr = this.magnitude.bind(py);
         let n = arr.len();
 
-        let items: Vec<PyObject> = (0..n)
-            .map(|i| {
-                let v: f64 = arr
-                    .call_method1("__getitem__", (i,))
-                    .unwrap()
-                    .extract()
-                    .unwrap();
-                PyQuantity::from_parts(v, this.units.clone(), Arc::clone(&this.registry))
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
-            .collect();
+        let mut items = Vec::with_capacity(n);
+        for i in 0..n {
+            let item = arr.call_method1("__getitem__", (i,))?;
+            let value: f64 = item.extract()?;
+            let q = PyQuantity::from_parts(value, this.units.clone(), Arc::clone(&this.registry));
+            let boxed = q.into_pyobject(py)?;
+            items.push(boxed.into_any().unbind());
+        }
 
         let list = pyo3::types::PyList::new(py, items)?;
-        list.call_method0("__iter__")?.extract()
+        let iterator = list.call_method0("__iter__")?;
+        Ok(iterator.unbind())
     }
 
     fn reshape(&self, py: Python<'_>, shape: PyObject) -> PyResult<PyObject> {
@@ -567,24 +555,31 @@ impl PyArrayQuantity {
         let reg = self.registry.lock().unwrap();
         let units_str = reg.format_units(&self.units);
         drop(reg);
-        py_aq_cls
-            .call1((reshaped, units_str, self._registry(py)?))?
-            .extract()
+        let registry = self._registry(py)?;
+        let result = py_aq_cls.call1((reshaped, units_str, registry))?;
+        Ok(result.unbind())
     }
 
     fn is_compatible_with(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let other_str: String = if let Ok(s) = other.extract::<String>() {
-            s
+        let name = if let Ok(s) = other.extract::<String>() {
+            Some(s)
         } else if let Ok(u) = other.extract::<PyUnit>() {
             let reg = u.registry.lock().unwrap();
-            reg.format_units(&u.units)
+            Some(reg.format_units(&u.units))
         } else {
-            return Ok(false);
+            None
         };
-        let mut reg = self.registry.lock().unwrap();
-        let self_dim = reg.get_dimensionality(&self.units).to_py()?;
-        let other_uc = reg.parse_unit_expr(&other_str).to_py()?;
-        let other_dim = reg.get_dimensionality(&other_uc).to_py()?;
-        Ok(self_dim == other_dim)
+        if let Some(other_str) = name {
+            let mut reg = self.registry.lock().unwrap();
+            let self_dim = reg.get_dimensionality(&self.units).to_py()?;
+            let other_uc = reg.parse_unit_expr(&other_str).to_py()?;
+            let other_dim = reg.get_dimensionality(&other_uc).to_py()?;
+            return Ok(self_dim == other_dim);
+        }
+        Ok(false)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/native/arrays.rs"]
+mod arrays_tests;

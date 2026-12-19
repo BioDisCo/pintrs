@@ -5,19 +5,17 @@ pub fn parse_definitions(text: &str) -> Vec<Definition> {
     let mut defs = Vec::new();
     let mut in_defaults_block = false;
     let mut in_skip_block = false;
-    let mut defaults_entries: Vec<(String, String)> = Vec::new();
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
+        let raw = raw_line.trim();
 
         // Skip empty lines
-        if line.is_empty() {
+        if raw.is_empty() {
             continue;
         }
 
-        // Strip comments (but not inside strings)
-        let line = strip_comment(line);
-        let line = line.trim();
+        let cleaned = strip_comment(raw);
+        let line = cleaned.trim();
         if line.is_empty() {
             defs.push(Definition::Comment);
             continue;
@@ -28,7 +26,6 @@ pub fn parse_definitions(text: &str) -> Vec<Definition> {
             if line == "@end" {
                 if in_defaults_block {
                     defs.push(Definition::Defaults(()));
-                    defaults_entries.clear();
                     in_defaults_block = false;
                 }
                 in_skip_block = false;
@@ -61,13 +58,10 @@ pub fn parse_definitions(text: &str) -> Vec<Definition> {
 
         // Inside defaults block
         if in_defaults_block {
-            if let Some((key, val)) = line.split_once('=') {
-                defaults_entries.push((key.trim().to_string(), val.trim().to_string()));
-            }
             continue;
         }
 
-        // Inside @group or @system block - skip these lines
+        // System blocks contain no unit declarations.
         if in_skip_block {
             continue;
         }
@@ -76,6 +70,8 @@ pub fn parse_definitions(text: &str) -> Vec<Definition> {
         if is_prefix_line(line) {
             if let Some(def) = parse_prefix(line) {
                 defs.push(Definition::Prefix(def));
+            } else {
+                defs.push(Definition::Invalid(line.to_string()));
             }
             continue;
         }
@@ -91,6 +87,8 @@ pub fn parse_definitions(text: &str) -> Vec<Definition> {
         // Otherwise it's a unit definition
         if let Some(def) = parse_unit(line) {
             defs.push(Definition::Unit(def));
+        } else {
+            defs.push(Definition::Invalid(line.to_string()));
         }
     }
 
@@ -187,12 +185,9 @@ fn parse_unit(line: &str) -> Option<UnitDef> {
     // Split on the first ';' to separate the relation from attribute segments
     // ("offset: ...", "logbase: ...; logfactor: ..."), each optionally followed
     // by "= alias" entries.
-    let (main_part, attr_part) = if let Some(pos) = line.find(';') {
-        let (main, rest) = line.split_at(pos);
-        (main, Some(&rest[1..]))
-    } else {
-        (line, None)
-    };
+    let (main_part, attr_part) = line
+        .split_once(';')
+        .map_or((line, None), |(main, rest)| (main, Some(rest)));
 
     let mut offset: Option<f64> = None;
     let mut logbase: Option<f64> = None;
@@ -200,26 +195,25 @@ fn parse_unit(line: &str) -> Option<UnitDef> {
     let mut extra_aliases_from_offset: Vec<String> = Vec::new();
 
     if let Some(rest) = attr_part {
-        for seg in rest.split(';') {
-            let seg = seg.trim();
-            // Aliases appear after '=' within a segment.
-            let key_val = if let Some(eq) = seg.find('=') {
-                for p in seg[eq + 1..].split('=') {
-                    let p = p.trim();
-                    if !p.is_empty() && p != "_" {
-                        extra_aliases_from_offset.push(p.to_string());
-                    }
+        for segment in rest.split(';') {
+            let mut fields = segment.split('=');
+            let key = fields.next();
+            let key_val = key.unwrap_or_default().trim();
+            for field in fields {
+                let p = field.trim();
+                if !p.is_empty() && p != "_" {
+                    extra_aliases_from_offset.push(p.to_string());
                 }
-                seg[..eq].trim()
-            } else {
-                seg
-            };
+            }
             if let Some(v) = key_val.strip_prefix("offset:") {
-                offset = eval_simple_expr(v.trim());
+                let value = eval_simple_expr(v.trim())?;
+                offset = Some(value);
             } else if let Some(v) = key_val.strip_prefix("logbase:") {
-                logbase = eval_simple_expr(v.trim());
+                let value = eval_simple_expr(v.trim())?;
+                logbase = Some(value);
             } else if let Some(v) = key_val.strip_prefix("logfactor:") {
-                logfactor = eval_simple_expr(v.trim());
+                let value = eval_simple_expr(v.trim())?;
+                logfactor = Some(value);
             }
         }
     }
@@ -278,10 +272,12 @@ fn parse_unit(line: &str) -> Option<UnitDef> {
     }
 
     // If no symbol from main part, use first alias from offset section
-    if symbol.is_none() && !extra_aliases_from_offset.is_empty() {
-        symbol = Some(extra_aliases_from_offset.remove(0));
+    let mut extras = extra_aliases_from_offset.into_iter();
+    if symbol.is_none() {
+        let first = extras.next();
+        symbol = first;
     }
-    aliases.extend(extra_aliases_from_offset);
+    aliases.extend(extras);
 
     Some(UnitDef {
         name,
@@ -298,8 +294,8 @@ fn parse_unit(line: &str) -> Option<UnitDef> {
 
 /// Evaluate simple numeric expressions like "1e-10", "2**10", "1e3", "64.79891",
 /// "π / 180", "5 / 9", "233.15 + 200 / 9"
-pub fn eval_simple_expr(s: &str) -> Option<f64> {
-    let s = s.trim();
+pub fn eval_simple_expr(input: &str) -> Option<f64> {
+    let s = input.trim();
     if s.is_empty() {
         return None;
     }
@@ -310,15 +306,19 @@ pub fn eval_simple_expr(s: &str) -> Option<f64> {
     }
 
     // Handle π
-    let s = s.replace('π', "3.1415926535897932384626433832795028841971693993751");
+    let expanded = s.replace('π', "3.1415926535897932384626433832795028841971693993751");
 
     // Tokenize and evaluate with basic precedence
-    eval_expression(&s)
+    eval_expression(&expanded)
 }
 
 fn eval_expression(s: &str) -> Option<f64> {
     let tokens = tokenize(s)?;
-    eval_tokens(&tokens, 0).map(|(v, _)| v)
+    let (value, consumed) = eval_tokens(&tokens, 0)?;
+    if consumed != tokens.len() {
+        return None;
+    }
+    Some(value)
 }
 
 #[derive(Debug, Clone)]
@@ -347,32 +347,9 @@ fn tokenize(s: &str) -> Option<Vec<Token>> {
                 tokens.push(Token::RParen);
                 i += 1;
             }
-            '+' | '/' => {
+            '+' | '-' | '/' | '^' => {
                 tokens.push(Token::Op(chars[i]));
                 i += 1;
-            }
-            '-' => {
-                // Could be unary minus or subtraction
-                let is_unary = tokens.is_empty()
-                    || matches!(tokens.last(), Some(Token::Op(_) | Token::LParen));
-                if is_unary {
-                    // Parse as part of a number
-                    let start = i;
-                    i += 1;
-                    while i < chars.len()
-                        && (chars[i].is_ascii_digit()
-                            || chars[i] == '.'
-                            || chars[i] == 'e'
-                            || chars[i] == 'E')
-                    {
-                        i += 1;
-                    }
-                    let num_str: String = chars[start..i].iter().collect();
-                    tokens.push(Token::Num(num_str.parse().ok()?));
-                } else {
-                    tokens.push(Token::Op('-'));
-                    i += 1;
-                }
             }
             '*' => {
                 if i + 1 < chars.len() && chars[i + 1] == '*' {
@@ -384,29 +361,34 @@ fn tokenize(s: &str) -> Option<Vec<Token>> {
                 }
             }
             c if c.is_ascii_digit() || c == '.' => {
-                let start = i;
-                while i < chars.len()
-                    && (chars[i].is_ascii_digit()
-                        || chars[i] == '.'
-                        || chars[i] == 'e'
-                        || chars[i] == 'E'
-                        || ((chars[i] == '+' || chars[i] == '-')
-                            && i > start
-                            && (chars[i - 1] == 'e' || chars[i - 1] == 'E')))
-                {
-                    i += 1;
-                }
-                let num_str: String = chars[start..i].iter().collect();
-                tokens.push(Token::Num(num_str.parse().ok()?));
+                let (value, end) = read_number(&chars, i)?;
+                tokens.push(Token::Num(value));
+                i = end;
             }
-            _ => {
-                // Unknown char, skip
-                i += 1;
-            }
+            _ => return None,
         }
     }
 
     Some(tokens)
+}
+
+#[inline]
+pub(crate) fn read_number(chars: &[char], start: usize) -> Option<(f64, usize)> {
+    let mut i = start;
+    while i < chars.len()
+        && (chars[i].is_ascii_digit()
+            || chars[i] == '.'
+            || chars[i] == 'e'
+            || chars[i] == 'E'
+            || ((chars[i] == '+' || chars[i] == '-')
+                && i > start
+                && (chars[i - 1] == 'e' || chars[i - 1] == 'E')))
+    {
+        i += 1;
+    }
+    let number: String = chars[start..i].iter().collect();
+    let value = number.parse::<f64>().ok()?;
+    Some((value, i))
 }
 
 /// Simple recursive descent expression evaluator with precedence:
@@ -418,8 +400,8 @@ fn eval_tokens(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
     eval_additive(tokens, pos)
 }
 
-fn eval_additive(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
-    let (mut left, mut pos) = eval_multiplicative(tokens, pos)?;
+fn eval_additive(tokens: &[Token], start: usize) -> Option<(f64, usize)> {
+    let (mut left, mut pos) = eval_multiplicative(tokens, start)?;
     while pos < tokens.len() {
         match &tokens[pos] {
             Token::Op('+') => {
@@ -438,8 +420,8 @@ fn eval_additive(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
     Some((left, pos))
 }
 
-fn eval_multiplicative(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
-    let (mut left, mut pos) = eval_power(tokens, pos)?;
+fn eval_multiplicative(tokens: &[Token], start: usize) -> Option<(f64, usize)> {
+    let (mut left, mut pos) = eval_power(tokens, start)?;
     while pos < tokens.len() {
         match &tokens[pos] {
             Token::Op('*') => {
@@ -459,15 +441,17 @@ fn eval_multiplicative(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
 }
 
 fn eval_power(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
-    let (base, mut pos) = eval_atom(tokens, pos)?;
-    if pos < tokens.len() {
-        if let Token::Op('^') = &tokens[pos] {
-            let (exp, new_pos) = eval_power(tokens, pos + 1)?;
-            pos = new_pos;
-            return Some((base.powf(exp), pos));
+    let (base, end) = eval_atom(tokens, pos)?;
+    match tokens.get(end) {
+        Some(Token::Op(op)) => {
+            if *op == '^' {
+                let (exp, next) = eval_power(tokens, end + 1)?;
+                return Some((base.powf(exp), next));
+            }
+            Some((base, end))
         }
+        _ => Some((base, end)),
     }
-    Some((base, pos))
 }
 
 fn eval_atom(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
@@ -478,15 +462,15 @@ fn eval_atom(tokens: &[Token], pos: usize) -> Option<(f64, usize)> {
         Token::Num(v) => Some((*v, pos + 1)),
         Token::LParen => {
             let (val, new_pos) = eval_additive(tokens, pos + 1)?;
-            // expect RParen
-            if new_pos < tokens.len() {
-                if let Token::RParen = &tokens[new_pos] {
-                    return Some((val, new_pos + 1));
-                }
+            match tokens.get(new_pos) {
+                Some(Token::RParen) => Some((val, new_pos + 1)),
+                _ => None,
             }
-            Some((val, new_pos))
         }
-        Token::Op('-') => {
+        Token::Op(op) => {
+            if *op != '-' {
+                return None;
+            }
             let (val, new_pos) = eval_atom(tokens, pos + 1)?;
             Some((-val, new_pos))
         }
@@ -559,3 +543,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/native/parser.rs"]
+mod parser_tests;

@@ -47,5 +47,7 @@ pub enum Definition {
     Alias(AliasDef),
     Defaults(()),
     Comment,
+    /// Retain the offending line so strict callers can report a failed parse.
+    Invalid(String),
     Import(String),
 }
