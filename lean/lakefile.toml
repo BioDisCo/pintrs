@@ -1,0 +1,164 @@
+name = "pintrsProofs"
+defaultTargets = ["Pintrs"]
+
+[[require]]
+name = "rustLean"
+path = "../../language-semantics/rust-lean"
+
+[[require]]
+name = "pythonLean"
+git = "https://github.com/BioDisCo/language-semantics.git"
+rev = "python-lean-v0.3.0"
+subDir = "python-lean"
+
+[[require]]
+name = "pyO3Lean"
+path = "../../language-semantics/pyo3-lean"
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.34.0"
+
+[[input_file]]
+name = "srcArray"
+path = "../src/array_quantity.rs"
+text = true
+
+[[input_file]]
+name = "srcDefinition"
+path = "../src/definition.rs"
+text = true
+
+[[input_file]]
+name = "srcErrors"
+path = "../src/errors.rs"
+text = true
+
+[[input_file]]
+name = "srcBindings"
+path = "../src/lib.rs"
+text = true
+
+[[input_file]]
+name = "srcParser"
+path = "../src/parser.rs"
+text = true
+
+[[input_file]]
+name = "srcRegistry"
+path = "../src/registry.rs"
+text = true
+
+[[input_file]]
+name = "srcContainers"
+path = "../src/units_container.rs"
+text = true
+
+[[input_file]]
+name = "pyInit"
+path = "../python/pintrs/__init__.py"
+text = true
+
+[[input_file]]
+name = "pyContext"
+path = "../python/pintrs/context.py"
+text = true
+
+[[input_file]]
+name = "pyDefinitions"
+path = "../python/pintrs/definitions.py"
+text = true
+
+[[input_file]]
+name = "pyErrors"
+path = "../python/pintrs/errors.py"
+text = true
+
+[[input_file]]
+name = "pyFacetsInit"
+path = "../python/pintrs/facets/__init__.py"
+text = true
+
+[[input_file]]
+name = "pyFacetsNumpyInit"
+path = "../python/pintrs/facets/numpy/__init__.py"
+text = true
+
+[[input_file]]
+name = "pyFacetsNumpyQuantity"
+path = "../python/pintrs/facets/numpy/quantity.py"
+text = true
+
+[[input_file]]
+name = "pyFacetsPlainInit"
+path = "../python/pintrs/facets/plain/__init__.py"
+text = true
+
+[[input_file]]
+name = "pyFormatting"
+path = "../python/pintrs/formatting.py"
+text = true
+
+[[input_file]]
+name = "pyGroup"
+path = "../python/pintrs/group.py"
+text = true
+
+[[input_file]]
+name = "pyLogarithmic"
+path = "../python/pintrs/logarithmic.py"
+text = true
+
+[[input_file]]
+name = "pyMatplotlibSupport"
+path = "../python/pintrs/matplotlib_support.py"
+text = true
+
+[[input_file]]
+name = "pyNumpySupport"
+path = "../python/pintrs/numpy_support.py"
+text = true
+
+[[input_file]]
+name = "pyPandasSupport"
+path = "../python/pintrs/pandas_support.py"
+text = true
+
+[[input_file]]
+name = "pySystem"
+path = "../python/pintrs/system.py"
+text = true
+
+[[input_file]]
+name = "pyTesting"
+path = "../python/pintrs/testing.py"
+text = true
+
+[[lean_lib]]
+name = "Pintrs"
+needs = [
+  "srcArray",
+  "srcDefinition",
+  "srcErrors",
+  "srcBindings",
+  "srcParser",
+  "srcRegistry",
+  "srcContainers",
+  "pyInit",
+  "pyContext",
+  "pyDefinitions",
+  "pyErrors",
+  "pyFacetsInit",
+  "pyFacetsNumpyInit",
+  "pyFacetsNumpyQuantity",
+  "pyFacetsPlainInit",
+  "pyFormatting",
+  "pyGroup",
+  "pyLogarithmic",
+  "pyMatplotlibSupport",
+  "pyNumpySupport",
+  "pyPandasSupport",
+  "pySystem",
+  "pyTesting",
+]
