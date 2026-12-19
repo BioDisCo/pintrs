@@ -290,7 +290,7 @@ def wraps(
         def wrapper(*values: Any) -> Any:
             new_args: list[Any] = []
             if args is not None:
-                for val, unit_spec in zip(values, args):
+                for val, unit_spec in zip(values, args, strict=False):
                     if unit_spec is None:
                         if isinstance(val, Quantity):
                             new_args.append(val.magnitude)
@@ -331,7 +331,7 @@ def check(
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(func)
         def wrapper(*values: Any) -> Any:
-            for val, expected_dim in zip(values, args):
+            for val, expected_dim in zip(values, args, strict=False):
                 if expected_dim is None:
                     continue
                 if not isinstance(val, Quantity):

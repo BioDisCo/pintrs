@@ -11,7 +11,7 @@ private def attr (k : String) := call% "getattr" [ref% "self",strVal k,strVal ""
 private def defined (n : String) (p : Test) : Clause :=
   ⟨fun a => a.kind == .define && a.name == n,p,true⟩
 private def wrapped := defined "wrapper" (call% "functools.wraps" [ref% "func"])
-private def zipped := call% "zip" [ref% "values",args]
+private def zipped := call% "zip" [ref% "values",args,kw "strict" (lit "False")]
 private def power := either (lit "1.0") (call% "float" [ref% "exp"])
 def claimsConstruction : List Contract := [
   effect "_dim_error_init" [store "self._raw_msg" (either (ref% "units1") null),

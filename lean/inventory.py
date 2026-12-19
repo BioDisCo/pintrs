@@ -6,11 +6,10 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-
-import tomllib
 
 LEAN = Path(__file__).resolve().parent
 PROJECT = LEAN.parent
