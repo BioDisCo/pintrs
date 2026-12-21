@@ -42,7 +42,8 @@ jobs:
       - name: Build sdist
         uses: PyO3/maturin-action@04ac600d27cdf7a9a280dadf7147097c42b757ad # v1.50.1
         with:
-          maturin-version: v1.12.6
+          # Maturin 1.14+ writes the pax tar headers required by PyPI.
+          maturin-version: v1.16.0
           command: sdist
           args: --out dist
 
